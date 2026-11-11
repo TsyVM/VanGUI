@@ -1,0 +1,198 @@
+// =============================================================================
+// VanGUI 2.0 — Android (NDK) Platform Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_android. Satisfies VgPlatformConcept.
+// Feed every AInputEvent from your android_native_app_glue onInputEvent (or
+// AInputQueue) to process_event(); render with OpenGL ES 3 (VgRendererOpenGL3
+// with use_es3 = true) or Vulkan.
+//
+//   vg::VgPlatformAndroid platform;  platform.window = app->window;  platform.init();
+//   int32_t on_input(android_app*, AInputEvent* e) { return platform.process_event(e) ? 1 : 0; }
+//   // each frame:
+//   platform.new_frame();
+//   vg::set_display_size(platform.get_display_size());
+//   vg::feed_events(platform.poll_events());
+//   vg::new_frame(); ... vg::render();
+//
+// Touch: the first finger acts as the left mouse button (VgMouseSource::TouchScreen,
+// so scroll-by-drag works); styluses report as Pen; mice/trackpads as Mouse,
+// with buttons and wheel. Text: the NDK has no text input API: show the soft
+// keyboard and forward characters from Java (push_char()) when vg::want_text_input().
+// Clipboard is kept in-process (the NDK has no clipboard API either).
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_platform.h"
+
+#if defined(__ANDROID__) || defined(VG_HAS_ANDROID) || defined(VG_BACKEND_ANDROID)
+
+#include <android/input.h>
+#include <android/keycodes.h>
+#include <android/native_window.h>
+#include <time.h>
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vg {
+
+class VgPlatformAndroid {
+public:
+    ANativeWindow* window = nullptr;   // may change on resume: set it again before new_frame()
+
+    bool init() { time_base_ = now(); return true; }
+    void shutdown() { events_.clear(); }
+    void new_frame() { events_.clear(); }
+    std::span<const VgEvent> poll_events() { return events_; }
+
+    VgVec2 get_display_size() {
+        if (!window) return {};
+        return {static_cast<f32>(ANativeWindow_getWidth(window)), static_cast<f32>(ANativeWindow_getHeight(window))};
+    }
+    VgVec2 get_framebuffer_scale() { return {1.0f, 1.0f}; }   // ANativeWindow sizes are already pixels
+    f64 get_time_seconds() { return now() - time_base_; }
+    void set_cursor(VgMouseCursor) {}                         // no cursor shapes on Android
+    void set_clipboard_text(std::string_view text) { clipboard_.assign(text.substr(0, 1u << 24)); }
+    std::string_view get_clipboard_text() { return clipboard_; }
+
+    /// Characters from the Java side (soft keyboard / InputConnection).
+    void push_char(u32 codepoint) { if (codepoint >= 32 && codepoint != 127) push(VgEvent::make_char(codepoint)); }
+
+    /// Returns true when VanGUI consumed the event.
+    bool process_event(const AInputEvent* e) {
+        if (!e) return false;
+        switch (AInputEvent_getType(e)) {
+        case AINPUT_EVENT_TYPE_KEY: {
+            const int32_t code = AKeyEvent_getKeyCode(e);
+            const int32_t action = AKeyEvent_getAction(e);
+            const int32_t meta = AKeyEvent_getMetaState(e);
+            VgModFlags mods = VgModFlags::None;
+            if (meta & AMETA_CTRL_ON)  mods |= VgModFlags::Ctrl;
+            if (meta & AMETA_SHIFT_ON) mods |= VgModFlags::Shift;
+            if (meta & AMETA_ALT_ON)   mods |= VgModFlags::Alt;
+            if (meta & AMETA_META_ON)  mods |= VgModFlags::Super;
+            if (action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_UP) return false;   // MULTIPLE: unsupported
+            if (AKeyEvent_getRepeatCount(e) > 0 && action == AKEY_EVENT_ACTION_DOWN) return true;  // VanGUI repeats itself
+            const VgKey k = map_key(code);
+            if (k == VgKey::None) return false;
+            push(VgEvent::make_key(k, action == AKEY_EVENT_ACTION_DOWN, mods));
+            return true;
+        }
+        case AINPUT_EVENT_TYPE_MOTION: {
+            int32_t action = AMotionEvent_getAction(e);
+            const auto pointer = static_cast<size_t>((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+            if (pointer >= AMotionEvent_getPointerCount(e)) return false;
+            action &= AMOTION_EVENT_ACTION_MASK;
+            const int32_t tool = AMotionEvent_getToolType(e, pointer);
+            switch (tool) {
+                case AMOTION_EVENT_TOOL_TYPE_MOUSE:  add_mouse_source_event(VgMouseSource::Mouse); break;
+                case AMOTION_EVENT_TOOL_TYPE_STYLUS:
+                case AMOTION_EVENT_TOOL_TYPE_ERASER: add_mouse_source_event(VgMouseSource::Pen); break;
+                default:                             add_mouse_source_event(VgMouseSource::TouchScreen); break;
+            }
+            const f32 x = AMotionEvent_getX(e, pointer), y = AMotionEvent_getY(e, pointer);
+            switch (action) {
+            case AMOTION_EVENT_ACTION_DOWN:
+            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_CANCEL:
+                // Fingers/styluses press the left button; mice report BUTTON_PRESS/RELEASE below.
+                if (tool == AMOTION_EVENT_TOOL_TYPE_FINGER || tool == AMOTION_EVENT_TOOL_TYPE_UNKNOWN ||
+                    tool == AMOTION_EVENT_TOOL_TYPE_STYLUS) {
+                    push(VgEvent::make_mouse_move(x, y));
+                    push(VgEvent::make_mouse_button(VgMouseButton::Left, action == AMOTION_EVENT_ACTION_DOWN));
+                    if (action != AMOTION_EVENT_ACTION_DOWN && tool == AMOTION_EVENT_TOOL_TYPE_FINGER)
+                        push(VgEvent::make_mouse_move(-3.4e38f, -3.4e38f));   // finger lifted: nothing is hovered
+                }
+                return true;
+            case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+            case AMOTION_EVENT_ACTION_BUTTON_RELEASE: {
+                const int32_t bs = AMotionEvent_getButtonState(e);
+                push(VgEvent::make_mouse_move(x, y));
+                set_button(VgMouseButton::Left, (bs & AMOTION_EVENT_BUTTON_PRIMARY) != 0);
+                set_button(VgMouseButton::Right, (bs & AMOTION_EVENT_BUTTON_SECONDARY) != 0);
+                set_button(VgMouseButton::Middle, (bs & AMOTION_EVENT_BUTTON_TERTIARY) != 0);
+                return true;
+            }
+            case AMOTION_EVENT_ACTION_HOVER_MOVE:
+            case AMOTION_EVENT_ACTION_MOVE:
+                push(VgEvent::make_mouse_move(x, y));
+                return true;
+            case AMOTION_EVENT_ACTION_SCROLL:
+                push(VgEvent::make_mouse_wheel(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HSCROLL, pointer),
+                                               AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_VSCROLL, pointer)));
+                return true;
+            default:
+                return false;
+            }
+        }
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::vector<VgEvent> events_;
+    std::string          clipboard_;
+    f64                  time_base_ = 0.0;
+    bool                 buttons_[3] = {false, false, false};
+
+    void push(const VgEvent& e) { if (events_.size() < 8192) events_.push_back(e); }
+
+    void set_button(VgMouseButton b, bool down) {
+        const auto i = static_cast<usize>(b);
+        if (i >= 3 || buttons_[i] == down) return;
+        buttons_[i] = down;
+        push(VgEvent::make_mouse_button(b, down));
+    }
+
+    static f64 now() {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<f64>(ts.tv_sec) + static_cast<f64>(ts.tv_nsec) / 1e9;
+    }
+
+    static VgKey map_key(int32_t k) noexcept {
+        if (k >= AKEYCODE_A && k <= AKEYCODE_Z) return static_cast<VgKey>(static_cast<u32>(VgKey::A) + static_cast<u32>(k - AKEYCODE_A));
+        if (k >= AKEYCODE_0 && k <= AKEYCODE_9) return static_cast<VgKey>(static_cast<u32>(VgKey::Num0) + static_cast<u32>(k - AKEYCODE_0));
+        if (k >= AKEYCODE_NUMPAD_0 && k <= AKEYCODE_NUMPAD_9) return static_cast<VgKey>(static_cast<u32>(VgKey::Kp0) + static_cast<u32>(k - AKEYCODE_NUMPAD_0));
+        if (k >= AKEYCODE_F1 && k <= AKEYCODE_F12) return static_cast<VgKey>(static_cast<u32>(VgKey::F1) + static_cast<u32>(k - AKEYCODE_F1));
+        switch (k) {
+            case AKEYCODE_TAB: return VgKey::Tab;                 case AKEYCODE_DPAD_LEFT: return VgKey::LeftArrow;
+            case AKEYCODE_DPAD_RIGHT: return VgKey::RightArrow;   case AKEYCODE_DPAD_UP: return VgKey::UpArrow;
+            case AKEYCODE_DPAD_DOWN: return VgKey::DownArrow;     case AKEYCODE_PAGE_UP: return VgKey::PageUp;
+            case AKEYCODE_PAGE_DOWN: return VgKey::PageDown;      case AKEYCODE_MOVE_HOME: return VgKey::Home;
+            case AKEYCODE_MOVE_END: return VgKey::End;            case AKEYCODE_INSERT: return VgKey::Insert;
+            case AKEYCODE_FORWARD_DEL: return VgKey::Delete;      case AKEYCODE_DEL: return VgKey::Backspace;
+            case AKEYCODE_SPACE: return VgKey::Space;             case AKEYCODE_ENTER: return VgKey::Enter;
+            case AKEYCODE_ESCAPE: return VgKey::Escape;           case AKEYCODE_BACK: return VgKey::Escape;
+            case AKEYCODE_FORWARD: return VgKey::AppForward;
+            case AKEYCODE_APOSTROPHE: return VgKey::Apostrophe;   case AKEYCODE_COMMA: return VgKey::Comma;
+            case AKEYCODE_MINUS: return VgKey::Minus;             case AKEYCODE_PERIOD: return VgKey::Period;
+            case AKEYCODE_SLASH: return VgKey::Slash;             case AKEYCODE_SEMICOLON: return VgKey::Semicolon;
+            case AKEYCODE_EQUALS: return VgKey::Equal;            case AKEYCODE_LEFT_BRACKET: return VgKey::LeftBracket;
+            case AKEYCODE_BACKSLASH: return VgKey::Backslash;     case AKEYCODE_RIGHT_BRACKET: return VgKey::RightBracket;
+            case AKEYCODE_GRAVE: return VgKey::GraveAccent;       case AKEYCODE_CAPS_LOCK: return VgKey::CapsLock;
+            case AKEYCODE_SCROLL_LOCK: return VgKey::ScrollLock;  case AKEYCODE_NUM_LOCK: return VgKey::NumLock;
+            case AKEYCODE_SYSRQ: return VgKey::PrintScreen;       case AKEYCODE_BREAK: return VgKey::Pause;
+            case AKEYCODE_NUMPAD_DOT: return VgKey::KpDecimal;    case AKEYCODE_NUMPAD_DIVIDE: return VgKey::KpDivide;
+            case AKEYCODE_NUMPAD_MULTIPLY: return VgKey::KpMultiply; case AKEYCODE_NUMPAD_SUBTRACT: return VgKey::KpSubtract;
+            case AKEYCODE_NUMPAD_ADD: return VgKey::KpAdd;        case AKEYCODE_NUMPAD_ENTER: return VgKey::KpEnter;
+            case AKEYCODE_NUMPAD_EQUALS: return VgKey::KpEqual;
+            case AKEYCODE_CTRL_LEFT: return VgKey::LeftControl;   case AKEYCODE_SHIFT_LEFT: return VgKey::LeftShift;
+            case AKEYCODE_ALT_LEFT: return VgKey::LeftAlt;        case AKEYCODE_META_LEFT: return VgKey::LeftSuper;
+            case AKEYCODE_CTRL_RIGHT: return VgKey::RightControl; case AKEYCODE_SHIFT_RIGHT: return VgKey::RightShift;
+            case AKEYCODE_ALT_RIGHT: return VgKey::RightAlt;      case AKEYCODE_META_RIGHT: return VgKey::RightSuper;
+            case AKEYCODE_MENU: return VgKey::Menu;
+            default: return VgKey::None;
+        }
+    }
+};
+
+static_assert(VgPlatformConcept<VgPlatformAndroid>, "VgPlatformAndroid must satisfy VgPlatformConcept");
+
+} // namespace vg
+
+#endif // __ANDROID__ || VG_BACKEND_ANDROID

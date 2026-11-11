@@ -1,0 +1,740 @@
+// =============================================================================
+// VanGUI 2.0 — Direct3D 9 Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_dx9.cpp. Satisfies VgRendererConcept.
+//
+// The application owns the IDirect3DDevice9 (as in 1.x): it calls
+// BeginScene / EndScene / Present itself, and render_draw_data() draws into
+// whatever render target is bound, restoring every piece of device state it
+// touches (state block + transforms).
+//
+//   vg::VgRendererDX9 renderer;
+//   renderer.set_device(d3d_device);         // AddRef'd, released in shutdown()
+//   renderer.init();
+//   ... per frame:
+//   device->BeginScene();
+//   renderer.render_draw_data(*vg::get_draw_data());
+//   device->EndScene();  device->Present(...);
+//
+// Device reset (window resize, D3DERR_DEVICENOTRESET):
+//   renderer.invalidate_device_objects();  device->Reset(&pp);  renderer.create_device_objects();
+//
+// Textures go to D3DPOOL_MANAGED and survive Reset by themselves. On a
+// Direct3D9Ex device (no managed pool) they fall back to D3DPOOL_DEFAULT with
+// a CPU copy that create_device_objects() re-uploads.
+//
+// Extras over 1.x:
+//   - 32-bit indices when the device supports them, 16-bit conversion
+//     otherwise (lists over 65536 vertices are then skipped, logged once).
+//   - framebuffer_scale honoured for viewport, scissor and projection.
+//   - backdrop blur via a StretchRect down/up chain (fixed function, no
+//     shaders): bilinear pyramid, composited through a rounded-rect fan.
+//     Saturation is not applied. Needs D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES.
+//   - sampler-filter commands (VgDrawList::add_sampler_filter).
+//   - multi-viewport swap chains wrapped in their own BeginScene/EndScene.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+#include "vangui/draw/vg_blur.h"
+
+#include <d3d9.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "d3d9.lib")
+#endif
+
+namespace vg {
+
+namespace dx9_detail {
+
+struct Vertex {
+    float    pos[3];
+    D3DCOLOR col;
+    float    uv[2];
+};
+inline constexpr DWORD k_fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+/// Pre-transformed vertex for the blur composite (framebuffer pixels).
+struct ScreenVertex {
+    float    pos[4];
+    D3DCOLOR col;
+    float    uv[2];
+};
+inline constexpr DWORD k_screen_fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+/// VgColor is RGBA in memory (0xAABBGGRR); D3DCOLOR is 0xAARRGGBB.
+inline D3DCOLOR to_argb(u32 c) noexcept {
+    return static_cast<D3DCOLOR>((c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16));
+}
+
+template <typename T> inline void safe_release(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+inline constexpr i32 k_blur_levels = 7;   // full size .. 1/64
+
+} // namespace dx9_detail
+
+class VgRendererDX9 {
+public:
+    VgRendererDX9() = default;
+    VgRendererDX9(const VgRendererDX9&) = delete;
+    VgRendererDX9& operator=(const VgRendererDX9&) = delete;
+    ~VgRendererDX9() { shutdown(); }
+
+    // -- Configuration (before init) --
+
+    /// The application's device. AddRef'd by init(), released by shutdown().
+    void set_device(IDirect3DDevice9* device) noexcept { pending_device_ = device; }
+
+    // -- VgRendererConcept --
+
+    bool init() {
+        if (device_) return true;
+        if (!pending_device_) { debug_log("dx9: set_device() before init()"); return false; }
+        device_ = pending_device_;
+        device_->AddRef();
+
+        D3DCAPS9 caps{};
+        if (SUCCEEDED(device_->GetDeviceCaps(&caps))) {
+            index32_ = caps.MaxVertexIndex > 0xFFFFu;
+            blur_supported_ = (caps.DevCaps2 & D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES) != 0;
+            max_texture_ = std::max<u32>(static_cast<u32>(caps.MaxTextureWidth), 1u);
+            max_texture_h_ = std::max<u32>(static_cast<u32>(caps.MaxTextureHeight), 1u);
+        }
+        has_rgba_ = check_format_support(D3DFMT_A8B8G8R8);
+        return true;
+    }
+
+    void shutdown() {
+        if (!device_) return;
+        uninstall_viewport_callbacks();
+        invalidate_device_objects();
+        for (TextureEntry& t : textures_) dx9_detail::safe_release(t.tex);
+        textures_.clear();
+        dx9_detail::safe_release(device_);
+        pending_device_ = nullptr;
+    }
+
+    void new_frame() {
+        if (device_ && invalidated_) (void)create_device_objects();
+    }
+
+    void render_draw_data(const VgDrawData& dd) {
+        using namespace dx9_detail;
+        if (!device_ || invalidated_) return;
+        const f32 fb_w = dd.display_size.x * dd.framebuffer_scale.x;
+        const f32 fb_h = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+
+        usize total_vtx = 0, total_idx = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            total_vtx += list->vertices().size();
+            total_idx += list->indices().size();
+        }
+        if (total_vtx == 0 || total_idx == 0) return;
+        if (total_vtx > 0x7FFFFFFu || total_idx > 0x7FFFFFFu) return;
+        if (!ensure_buffers(static_cast<u32>(total_vtx), static_cast<u32>(total_idx))) return;
+
+        // Back up everything (1.x did the same): a state block plus the
+        // fixed-function transforms, which D3DSBT_ALL does not cover on every driver.
+        IDirect3DStateBlock9* state_block = nullptr;
+        if (FAILED(device_->CreateStateBlock(D3DSBT_ALL, &state_block)) || !state_block) return;
+        if (FAILED(state_block->Capture())) { state_block->Release(); return; }
+        D3DMATRIX last_world{}, last_view{}, last_projection{};
+        device_->GetTransform(D3DTS_WORLD, &last_world);
+        device_->GetTransform(D3DTS_VIEW, &last_view);
+        device_->GetTransform(D3DTS_PROJECTION, &last_projection);
+
+        if (upload(dd, static_cast<u32>(total_vtx), static_cast<u32>(total_idx))) {
+            bind_buffers();
+            setup_render_state(dd, fb_w, fb_h);
+
+            const VgVec2 off = dd.display_pos, sc = dd.framebuffer_scale;
+            u32 global_vtx = 0, global_idx = 0;
+            for (const VgDrawList* list : dd.draw_lists) {
+                if (!list) continue;
+                const u32 nv = static_cast<u32>(list->vertices().size());
+                const u32 ni = static_cast<u32>(list->indices().size());
+                const bool drawable = index32_ || nv <= 0x10000u;
+                set_filter(VgSamplerFilter::Linear);
+                for (const VgDrawCmd& cmd : list->commands()) {
+                    VgSamplerFilter filter{};
+                    if (VgDrawList::sampler_command(cmd, &filter)) { set_filter(filter); continue; }
+                    if (VgDrawList::is_blur_command(cmd)) {
+                        const VgBlurRequest* req = list->blur_request(cmd);
+                        if (req && blur_enabled_ && blur_supported_ && apply_blur(*req, dd)) {
+                            ++blurs_drawn_;
+                            bind_buffers();
+                            setup_render_state(dd, fb_w, fb_h);
+                            set_filter(filter_);
+                        }
+                        continue;
+                    }
+                    if (cmd.callback) {
+                        cmd.callback(cmd, cmd.user_data);
+                        bind_buffers();
+                        setup_render_state(dd, fb_w, fb_h);
+                        set_filter(filter_);
+                        continue;
+                    }
+                    if (!drawable || cmd.elem_count == 0 || cmd.vtx_offset >= nv ||
+                        static_cast<u64>(cmd.idx_offset) + cmd.elem_count > ni)
+                        continue;
+                    const f32 x0 = std::clamp((cmd.clip_rect.min.x - off.x) * sc.x, 0.0f, fb_w);
+                    const f32 y0 = std::clamp((cmd.clip_rect.min.y - off.y) * sc.y, 0.0f, fb_h);
+                    const f32 x1 = std::clamp((cmd.clip_rect.max.x - off.x) * sc.x, 0.0f, fb_w);
+                    const f32 y1 = std::clamp((cmd.clip_rect.max.y - off.y) * sc.y, 0.0f, fb_h);
+                    if (!(x1 > x0) || !(y1 > y0)) continue;
+                    const RECT r = {static_cast<LONG>(x0), static_cast<LONG>(y0), static_cast<LONG>(x1), static_cast<LONG>(y1)};
+                    device_->SetScissorRect(&r);
+                    IDirect3DTexture9* tex = lookup(cmd.texture_id);
+                    if (!tex) continue;   // unknown ids are skipped, never drawn with a stale binding
+                    device_->SetTexture(0, tex);
+                    device_->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, static_cast<INT>(global_vtx + cmd.vtx_offset), 0,
+                                                  nv - cmd.vtx_offset, global_idx + cmd.idx_offset, cmd.elem_count / 3);
+                }
+                if (drawable) { global_vtx += nv; global_idx += ni; }
+            }
+            device_->SetTexture(0, nullptr);
+        }
+
+        device_->SetTransform(D3DTS_WORLD, &last_world);
+        device_->SetTransform(D3DTS_VIEW, &last_view);
+        device_->SetTransform(D3DTS_PROJECTION, &last_projection);
+        state_block->Apply();
+        state_block->Release();
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!device_ || !pixels || width == 0 || height == 0 || width > max_texture_ || height > max_texture_h_ ||
+            width > 16384 || height > 16384)
+            return VgTextureID::None;
+        TextureEntry e;
+        e.w = width;
+        e.h = height;
+        e.id = next_id_++;
+        if (!managed_failed_) {
+            e.tex = make_texture(width, height, D3DPOOL_MANAGED, 0);
+            if (!e.tex) managed_failed_ = true;   // Direct3D9Ex: no managed pool
+        }
+        if (!e.tex) {
+            e.tex = make_texture(width, height, D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC);
+            if (!e.tex) return VgTextureID::None;
+            e.default_pool = true;
+            e.pixels.assign(pixels, pixels + static_cast<usize>(width) * height * 4u);
+        }
+        if (!fill(e.tex, width, height, pixels)) { e.tex->Release(); return VgTextureID::None; }
+        textures_.push_back(std::move(e));
+        return static_cast<VgTextureID>(textures_.back().id);
+    }
+
+    void destroy_texture(VgTextureID id) {
+        const u64 key = static_cast<u64>(id);
+        const auto it = std::find_if(textures_.begin(), textures_.end(), [key](const TextureEntry& e) { return e.id == key; });
+        if (it == textures_.end()) return;
+        dx9_detail::safe_release(it->tex);
+        textures_.erase(it);
+    }
+
+    // -- Device loss --
+
+    /// Releases every D3DPOOL_DEFAULT resource. Call before IDirect3DDevice9::Reset().
+    void invalidate_device_objects() {
+        using namespace dx9_detail;
+        safe_release(vb_);
+        safe_release(ib_);
+        vb_size_ = ib_size_ = 0;
+        release_blur_targets();
+        for (TextureEntry& t : textures_) if (t.default_pool) safe_release(t.tex);
+        if (get_current_context())
+            for (VgViewport* vp : get_viewports())
+                if (auto* d = static_cast<ViewportData*>(vp->renderer_user_data)) safe_release(d->swap);
+        invalidated_ = device_ != nullptr;
+    }
+
+    /// Recreates what invalidate_device_objects() released. Call after a successful Reset().
+    bool create_device_objects() {
+        if (!device_) return false;
+        bool ok = true;
+        for (TextureEntry& t : textures_) {
+            if (!t.default_pool || t.tex) continue;
+            t.tex = make_texture(t.w, t.h, D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC);
+            ok = t.tex && fill(t.tex, t.w, t.h, t.pixels.data()) && ok;
+        }
+        if (get_current_context() && get_platform_io().renderer_user_data == this)
+            for (VgViewport* vp : get_viewports())
+                if (auto* d = static_cast<ViewportData*>(vp->renderer_user_data); d && !d->swap)
+                    make_swap_chain(vp, vp->size, *d);
+        invalidated_ = false;   // vertex/index buffers come back on the next render
+        return ok;
+    }
+
+    // -- Multi-viewport (one additional swap chain per OS window) --
+
+    /// Pair with VgPlatformWin32::install_viewport_callbacks().
+    void install_viewport_callbacks() {
+        if (!device_ || !get_current_context()) return;
+        VgPlatformIO& io = get_platform_io();
+        io.renderer_user_data = this;
+        io.renderer_create_window = &VgRendererDX9::vp_create;
+        io.renderer_destroy_window = &VgRendererDX9::vp_destroy;
+        io.renderer_set_window_size = &VgRendererDX9::vp_set_size;
+        io.renderer_render_window = &VgRendererDX9::vp_render;
+        io.renderer_swap_buffers = &VgRendererDX9::vp_swap;
+    }
+
+    // -- Extras --
+
+    void set_blur_enabled(bool on) noexcept { blur_enabled_ = on; }
+    VG_NODISCARD bool blur_supported() const noexcept { return blur_supported_; }
+    VG_NODISCARD u64 blurs_drawn() const noexcept { return blurs_drawn_; }
+    VG_NODISCARD bool uses_32bit_indices() const noexcept { return index32_; }
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size(); }
+    VG_NODISCARD IDirect3DDevice9* device() const noexcept { return device_; }
+
+private:
+    struct TextureEntry {
+        u64                 id = 0;
+        IDirect3DTexture9*  tex = nullptr;
+        u32                 w = 0, h = 0;
+        bool                default_pool = false;
+        std::vector<u8>     pixels;     // RGBA copy, only for D3DPOOL_DEFAULT textures
+    };
+
+    struct ViewportData {
+        IDirect3DSwapChain9* swap = nullptr;
+    };
+
+    struct BlurLevel {
+        IDirect3DTexture9* tex = nullptr;
+        IDirect3DSurface9* surf = nullptr;
+        u32 w = 0, h = 0;
+    };
+
+    // ---- Textures ----
+
+    IDirect3DTexture9* make_texture(u32 w, u32 h, D3DPOOL pool, DWORD usage) {
+        IDirect3DTexture9* tex = nullptr;
+        const D3DFORMAT fmt = has_rgba_ ? D3DFMT_A8B8G8R8 : D3DFMT_A8R8G8B8;
+        if (FAILED(device_->CreateTexture(w, h, 1, usage, fmt, pool, &tex, nullptr))) return nullptr;
+        return tex;
+    }
+
+    bool fill(IDirect3DTexture9* tex, u32 w, u32 h, const u8* rgba) {
+        D3DLOCKED_RECT lr{};
+        if (!tex || !rgba || FAILED(tex->LockRect(0, &lr, nullptr, 0)) || !lr.pBits) return false;
+        for (u32 y = 0; y < h; ++y) {
+            const u8* src = rgba + static_cast<usize>(y) * w * 4u;
+            u8* dst = static_cast<u8*>(lr.pBits) + static_cast<usize>(y) * static_cast<usize>(lr.Pitch);
+            if (has_rgba_) {
+                std::memcpy(dst, src, static_cast<usize>(w) * 4u);
+            } else {
+                for (u32 x = 0; x < w; ++x) {   // RGBA -> BGRA (D3DFMT_A8R8G8B8 in memory)
+                    dst[x * 4 + 0] = src[x * 4 + 2];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = src[x * 4 + 0];
+                    dst[x * 4 + 3] = src[x * 4 + 3];
+                }
+            }
+        }
+        tex->UnlockRect(0);
+        return true;
+    }
+
+    IDirect3DTexture9* lookup(VgTextureID id) const noexcept {
+        const u64 key = static_cast<u64>(id);
+        if (key == 0) return nullptr;
+        if (last_lookup_ < textures_.size() && textures_[last_lookup_].id == key) return textures_[last_lookup_].tex;
+        for (usize i = 0; i < textures_.size(); ++i)
+            if (textures_[i].id == key) { last_lookup_ = i; return textures_[i].tex; }
+        return nullptr;
+    }
+
+    bool check_format_support(D3DFORMAT format) {
+        IDirect3D9* d3d = nullptr;
+        if (FAILED(device_->GetDirect3D(&d3d)) || !d3d) return false;
+        D3DDEVICE_CREATION_PARAMETERS param{};
+        D3DDISPLAYMODE mode{};
+        bool ok = SUCCEEDED(device_->GetCreationParameters(&param)) && SUCCEEDED(device_->GetDisplayMode(0, &mode));
+        ok = ok && d3d->CheckDeviceFormat(param.AdapterOrdinal, param.DeviceType, mode.Format,
+                                          D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING,
+                                          D3DRTYPE_TEXTURE, format) == D3D_OK;
+        d3d->Release();
+        return ok;
+    }
+
+    // ---- Geometry ----
+
+    bool ensure_buffers(u32 vtx, u32 idx) {
+        using namespace dx9_detail;
+        if (!vb_ || vb_size_ < vtx) {
+            safe_release(vb_);
+            vb_size_ = vtx + 5000;
+            if (FAILED(device_->CreateVertexBuffer(vb_size_ * static_cast<UINT>(sizeof(Vertex)), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                   k_fvf, D3DPOOL_DEFAULT, &vb_, nullptr))) {
+                vb_ = nullptr; vb_size_ = 0; return false;
+            }
+        }
+        if (!ib_ || ib_size_ < idx) {
+            safe_release(ib_);
+            ib_size_ = idx + 10000;
+            const UINT stride = index32_ ? 4u : 2u;
+            if (FAILED(device_->CreateIndexBuffer(ib_size_ * stride, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                  index32_ ? D3DFMT_INDEX32 : D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib_, nullptr))) {
+                ib_ = nullptr; ib_size_ = 0; return false;
+            }
+        }
+        return true;
+    }
+
+    bool upload(const VgDrawData& dd, u32 total_vtx, u32 total_idx) {
+        using namespace dx9_detail;
+        void* vp = nullptr;
+        void* ip = nullptr;
+        if (FAILED(vb_->Lock(0, total_vtx * static_cast<UINT>(sizeof(Vertex)), &vp, D3DLOCK_DISCARD)) || !vp) return false;
+        if (FAILED(ib_->Lock(0, total_idx * (index32_ ? 4u : 2u), &ip, D3DLOCK_DISCARD)) || !ip) { vb_->Unlock(); return false; }
+        auto* vd = static_cast<Vertex*>(vp);
+        auto* i32d = static_cast<u32*>(ip);
+        auto* i16d = static_cast<u16*>(ip);
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            if (!index32_ && vtx.size() > 0x10000u) {   // cannot be addressed with 16-bit indices
+                if (!warned_16bit_) { debug_log("dx9: draw list with %zu vertices skipped (device lacks 32-bit indices)", vtx.size()); warned_16bit_ = true; }
+                continue;
+            }
+            for (const VgDrawVert& v : vtx) {
+                vd->pos[0] = v.pos.x; vd->pos[1] = v.pos.y; vd->pos[2] = 0.0f;
+                vd->col = to_argb(v.col.value);
+                vd->uv[0] = v.uv.x; vd->uv[1] = v.uv.y;
+                ++vd;
+            }
+            if (index32_) {
+                std::memcpy(i32d, idx.data(), idx.size_bytes());
+                i32d += idx.size();
+            } else {
+                for (VgDrawIdx i : idx) *i16d++ = static_cast<u16>(i);
+            }
+        }
+        vb_->Unlock();
+        ib_->Unlock();
+        return true;
+    }
+
+    void bind_buffers() {
+        device_->SetStreamSource(0, vb_, 0, sizeof(dx9_detail::Vertex));
+        device_->SetIndices(ib_);
+        device_->SetFVF(dx9_detail::k_fvf);
+    }
+
+    void set_filter(VgSamplerFilter f) {
+        filter_ = f;
+        const DWORD mode = f == VgSamplerFilter::Nearest ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+        device_->SetSamplerState(0, D3DSAMP_MINFILTER, mode);
+        device_->SetSamplerState(0, D3DSAMP_MAGFILTER, mode);
+    }
+
+    void setup_render_state(const VgDrawData& dd, f32 fb_w, f32 fb_h) {
+        D3DVIEWPORT9 vp{};
+        vp.Width = static_cast<DWORD>(fb_w);
+        vp.Height = static_cast<DWORD>(fb_h);
+        vp.MaxZ = 1.0f;
+        device_->SetViewport(&vp);
+        device_->SetPixelShader(nullptr);
+        device_->SetVertexShader(nullptr);
+        device_->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+        device_->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
+        device_->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        device_->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        device_->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        device_->SetRenderState(D3DRS_ZENABLE, FALSE);
+        device_->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        device_->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        device_->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        device_->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        device_->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+        device_->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+        device_->SetRenderState(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+        device_->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        device_->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        device_->SetRenderState(D3DRS_RANGEFOGENABLE, FALSE);
+        device_->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
+        device_->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        device_->SetRenderState(D3DRS_CLIPPING, TRUE);
+        device_->SetRenderState(D3DRS_LIGHTING, FALSE);
+        device_->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        device_->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        device_->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        device_->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        device_->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        device_->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        device_->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        device_->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+        device_->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        device_->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        device_->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        device_->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        device_->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        device_->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        device_->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        device_->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        device_->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+
+        // Orthographic projection over the display rect, with Direct3D 9's
+        // half-texel offset expressed in display units.
+        const f32 hx = 0.5f / std::max(dd.framebuffer_scale.x, 1e-6f);
+        const f32 hy = 0.5f / std::max(dd.framebuffer_scale.y, 1e-6f);
+        const f32 L = dd.display_pos.x + hx, R = dd.display_pos.x + dd.display_size.x + hx;
+        const f32 T = dd.display_pos.y + hy, B = dd.display_pos.y + dd.display_size.y + hy;
+        const D3DMATRIX identity = {{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                                      0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}}};
+        const D3DMATRIX projection = {{{2.0f / (R - L), 0.0f, 0.0f, 0.0f,
+                                        0.0f, 2.0f / (T - B), 0.0f, 0.0f,
+                                        0.0f, 0.0f, 0.5f, 0.0f,
+                                        (L + R) / (L - R), (T + B) / (B - T), 0.5f, 1.0f}}};
+        device_->SetTransform(D3DTS_WORLD, &identity);
+        device_->SetTransform(D3DTS_VIEW, &identity);
+        device_->SetTransform(D3DTS_PROJECTION, &projection);
+    }
+
+    // ---- Backdrop blur: StretchRect pyramid ----
+
+    void release_blur_targets() {
+        for (BlurLevel& l : blur_) {
+            dx9_detail::safe_release(l.surf);
+            dx9_detail::safe_release(l.tex);
+            l.w = l.h = 0;
+        }
+        blur_format_ = D3DFMT_UNKNOWN;
+    }
+
+    bool ensure_level(i32 i, u32 w, u32 h, D3DFORMAT fmt) {
+        BlurLevel& l = blur_[i];
+        if (l.tex && l.w >= w && l.h >= h && blur_format_ == fmt) return true;
+        dx9_detail::safe_release(l.surf);
+        dx9_detail::safe_release(l.tex);
+        const u32 nw = std::max(w, l.w), nh = std::max(h, l.h);
+        l.w = l.h = 0;
+        if (FAILED(device_->CreateTexture(nw, nh, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT, &l.tex, nullptr)) || !l.tex) {
+            l.tex = nullptr;
+            return false;
+        }
+        if (FAILED(l.tex->GetSurfaceLevel(0, &l.surf)) || !l.surf) { l.surf = nullptr; dx9_detail::safe_release(l.tex); return false; }
+        l.w = nw;
+        l.h = nh;
+        return true;
+    }
+
+    bool apply_blur(const VgBlurRequest& req, const VgDrawData& dd) {
+        using namespace dx9_detail;
+        IDirect3DSurface9* target = nullptr;
+        if (FAILED(device_->GetRenderTarget(0, &target)) || !target) return false;
+        D3DSURFACE_DESC td{};
+        bool ok = SUCCEEDED(target->GetDesc(&td));
+        const i32 fb_w = static_cast<i32>(td.Width), fb_h = static_cast<i32>(td.Height);
+        blur::Pass pass{};
+        blur::Region rg{};
+        ok = ok && blur::make_pass(req, dd.display_pos, dd.framebuffer_scale, fb_w, fb_h, &pass) && pass.sigma >= 0.5f;
+
+        // A bilinear 2:1 pyramid of depth k blurs by roughly 2^k * 0.6 pixels.
+        i32 depth = 1;
+        while (ok && depth < k_blur_levels - 1 && static_cast<f32>(1 << depth) * 0.6f < pass.sigma) ++depth;
+        ok = ok && blur::region_for(pass.x0, pass.y0, pass.x1, pass.y1, static_cast<f32>(2 << depth), fb_w, fb_h, &rg);
+        if (ok && blur_format_ != td.Format) release_blur_targets();
+
+        const u32 rw = ok ? static_cast<u32>(rg.x1 - rg.x0) : 0u, rh = ok ? static_cast<u32>(rg.y1 - rg.y0) : 0u;
+        u32 lw[k_blur_levels] = {}, lh[k_blur_levels] = {};
+        for (i32 i = 0; ok && i <= depth; ++i) {
+            lw[i] = std::max(1u, (rw + (1u << i) - 1u) >> i);
+            lh[i] = std::max(1u, (rh + (1u << i) - 1u) >> i);
+            ok = ensure_level(i, lw[i], lh[i], td.Format);
+        }
+        if (ok) blur_format_ = td.Format;
+
+        if (ok) {
+            // Region out of the target (1:1, which also resolves MSAA), down the
+            // pyramid and back up to level 1, all with bilinear filtering.
+            const RECT src = {rg.x0, rg.y0, rg.x1, rg.y1};
+            RECT lr[k_blur_levels];
+            for (i32 i = 0; i <= depth; ++i) lr[i] = {0, 0, static_cast<LONG>(lw[i]), static_cast<LONG>(lh[i])};
+            ok = SUCCEEDED(device_->StretchRect(target, &src, blur_[0].surf, &lr[0], D3DTEXF_NONE));
+            for (i32 i = 1; ok && i <= depth; ++i)
+                ok = SUCCEEDED(device_->StretchRect(blur_[i - 1].surf, &lr[i - 1], blur_[i].surf, &lr[i], D3DTEXF_LINEAR));
+            for (i32 i = depth - 1; ok && i >= 1; --i)
+                ok = SUCCEEDED(device_->StretchRect(blur_[i + 1].surf, &lr[i + 1], blur_[i].surf, &lr[i], D3DTEXF_LINEAR));
+        }
+
+        if (ok) {
+            const i32 src_level = depth >= 1 ? 1 : 0;
+            const BlurLevel& L = blur_[src_level];
+            const f32 su = static_cast<f32>(lw[src_level]) / (static_cast<f32>(rw) * static_cast<f32>(L.w));
+            const f32 sv = static_cast<f32>(lh[src_level]) / (static_cast<f32>(rh) * static_cast<f32>(L.h));
+            const f32 umax = (static_cast<f32>(lw[src_level]) - 0.5f) / static_cast<f32>(L.w);
+            const f32 vmax = (static_cast<f32>(lh[src_level]) - 0.5f) / static_cast<f32>(L.h);
+
+            // Rounded-rect fan around the panel centre.
+            const f32 x0 = pass.x0, y0 = pass.y0, x1 = pass.x1, y1 = pass.y1;
+            const f32 r = std::clamp(pass.rounding, 0.0f, std::min(x1 - x0, y1 - y0) * 0.5f);
+            constexpr i32 k_seg = 8;
+            ScreenVertex fan[2 + 4 * (k_seg + 1)];
+            i32 n = 0;
+            auto put = [&](f32 x, f32 y) {
+                ScreenVertex& v = fan[n++];
+                v.pos[0] = x - 0.5f; v.pos[1] = y - 0.5f; v.pos[2] = 0.0f; v.pos[3] = 1.0f;
+                v.col = 0xFFFFFFFFu;
+                v.uv[0] = std::min((x - static_cast<f32>(rg.x0)) * su, umax);
+                v.uv[1] = std::min((y - static_cast<f32>(rg.y0)) * sv, vmax);
+            };
+            put((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+            const f32 cx[4] = {x1 - r, x0 + r, x0 + r, x1 - r};
+            const f32 cy[4] = {y1 - r, y1 - r, y0 + r, y0 + r};
+            for (i32 c = 0; c < 4; ++c)
+                for (i32 s = 0; s <= k_seg; ++s) {
+                    const f32 a = (static_cast<f32>(c) + static_cast<f32>(s) / static_cast<f32>(k_seg)) * 1.5707964f;
+                    put(cx[c] + std::cos(a) * r, cy[c] + std::sin(a) * r);
+                }
+            fan[n] = fan[1];
+            ++n;
+
+            const RECT clip = {static_cast<LONG>(std::max(pass.cx0, std::floor(x0))), static_cast<LONG>(std::max(pass.cy0, std::floor(y0))),
+                               static_cast<LONG>(std::min(pass.cx1, std::ceil(x1))), static_cast<LONG>(std::min(pass.cy1, std::ceil(y1)))};
+            if (clip.right > clip.left && clip.bottom > clip.top) {
+                device_->SetScissorRect(&clip);
+                device_->SetFVF(k_screen_fvf);
+                device_->SetTexture(0, L.tex);
+                device_->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                device_->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+                device_->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);   // the pyramid's alpha is the target's, not coverage
+                ok = SUCCEEDED(device_->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, static_cast<UINT>(n - 2), fan, sizeof(ScreenVertex)));
+                device_->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            } else {
+                ok = false;
+            }
+        }
+        target->Release();
+        return ok;
+    }
+
+    // ---- Viewports ----
+
+    static VgRendererDX9* self_from_io() {
+        return get_current_context() ? static_cast<VgRendererDX9*>(get_platform_io().renderer_user_data) : nullptr;
+    }
+
+    void uninstall_viewport_callbacks() {
+        if (!get_current_context() || get_platform_io().renderer_user_data != this) return;
+        VgPlatformIO& io = get_platform_io();
+        for (VgViewport* vp : get_viewports())
+            if (vp != get_main_viewport() && vp->renderer_user_data) vp_destroy(vp);
+        io.renderer_user_data = nullptr;
+        io.renderer_create_window = nullptr;
+        io.renderer_destroy_window = nullptr;
+        io.renderer_set_window_size = nullptr;
+        io.renderer_render_window = nullptr;
+        io.renderer_swap_buffers = nullptr;
+    }
+
+    void make_swap_chain(VgViewport* vp, VgVec2 size, ViewportData& d) {
+        HWND hwnd = static_cast<HWND>(vp->platform_handle_raw ? vp->platform_handle_raw : vp->platform_handle);
+        if (!hwnd || !device_) return;
+        D3DPRESENT_PARAMETERS pp{};
+        pp.Windowed = TRUE;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.BackBufferWidth = static_cast<UINT>(std::max(size.x, 1.0f));
+        pp.BackBufferHeight = static_cast<UINT>(std::max(size.y, 1.0f));
+        pp.BackBufferFormat = D3DFMT_UNKNOWN;
+        pp.hDeviceWindow = hwnd;
+        pp.EnableAutoDepthStencil = FALSE;
+        pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        if (FAILED(device_->CreateAdditionalSwapChain(&pp, &d.swap))) d.swap = nullptr;
+    }
+
+    static void vp_create(VgViewport* vp) {
+        VgRendererDX9* self = self_from_io();
+        if (!self || !vp || !self->device_) return;
+        auto* d = new ViewportData();
+        vp->renderer_user_data = d;
+        if (!self->invalidated_) self->make_swap_chain(vp, vp->size, *d);
+    }
+
+    static void vp_destroy(VgViewport* vp) {
+        if (!vp) return;
+        if (auto* d = static_cast<ViewportData*>(vp->renderer_user_data)) {
+            dx9_detail::safe_release(d->swap);
+            delete d;
+        }
+        vp->renderer_user_data = nullptr;
+    }
+
+    static void vp_set_size(VgViewport* vp, VgVec2 size) {
+        VgRendererDX9* self = self_from_io();
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (!self || !d) return;
+        dx9_detail::safe_release(d->swap);
+        if (!self->invalidated_) self->make_swap_chain(vp, size, *d);
+    }
+
+    static void vp_render(VgViewport* vp, void*) {
+        VgRendererDX9* self = self_from_io();
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (!self || !d || !d->swap || !vp->draw_data || !self->device_ || self->invalidated_) return;
+        IDirect3DDevice9* dev = self->device_;
+        IDirect3DSurface9* rt = nullptr;
+        IDirect3DSurface9* last_rt = nullptr;
+        IDirect3DSurface9* last_ds = nullptr;
+        if (FAILED(d->swap->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &rt)) || !rt) return;
+        dev->GetRenderTarget(0, &last_rt);
+        dev->GetDepthStencilSurface(&last_ds);
+        dev->SetRenderTarget(0, rt);
+        dev->SetDepthStencilSurface(nullptr);
+        // 1.x drew here without a scene; Direct3D 9 requires one.
+        const bool own_scene = SUCCEEDED(dev->BeginScene());
+        if (!has_flag(vp->flags, VgViewportFlags::NoRendererClear))
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+        self->render_draw_data(*vp->draw_data);
+        if (own_scene) dev->EndScene();
+        dev->SetRenderTarget(0, last_rt);
+        dev->SetDepthStencilSurface(last_ds);
+        rt->Release();
+        if (last_rt) last_rt->Release();
+        if (last_ds) last_ds->Release();
+    }
+
+    static void vp_swap(VgViewport* vp, void*) {
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (d && d->swap) (void)d->swap->Present(nullptr, nullptr, nullptr, nullptr, 0);
+    }
+
+    IDirect3DDevice9*       pending_device_ = nullptr;
+    IDirect3DDevice9*       device_ = nullptr;
+    IDirect3DVertexBuffer9* vb_ = nullptr;
+    IDirect3DIndexBuffer9*  ib_ = nullptr;
+    u32                     vb_size_ = 0, ib_size_ = 0;
+    u32                     max_texture_ = 4096, max_texture_h_ = 4096;
+    bool                    index32_ = true;
+    bool                    has_rgba_ = false;
+    bool                    managed_failed_ = false;
+    bool                    invalidated_ = false;
+    bool                    warned_16bit_ = false;
+    bool                    blur_supported_ = false;
+    bool                    blur_enabled_ = true;
+    u64                     blurs_drawn_ = 0;
+    VgSamplerFilter         filter_ = VgSamplerFilter::Linear;
+    u64                     next_id_ = 1;
+    mutable usize           last_lookup_ = 0;
+    std::vector<TextureEntry> textures_;
+    BlurLevel               blur_[dx9_detail::k_blur_levels];
+    D3DFORMAT               blur_format_ = D3DFMT_UNKNOWN;
+};
+
+static_assert(VgRendererConcept<VgRendererDX9>, "VgRendererDX9 must satisfy VgRendererConcept");
+
+} // namespace vg

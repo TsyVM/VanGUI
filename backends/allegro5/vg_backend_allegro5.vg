@@ -1,0 +1,344 @@
+// =============================================================================
+// VanGUI 2.0 — Allegro 5 Platform + Renderer Backends
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_allegro5. The platform half translates
+// ALLEGRO_EVENTs (keyboard, mouse, touch, display focus/resize) into
+// VgEvents; the renderer half draws with al_draw_indexed_prim (Allegro's
+// primitives addon). Needs Allegro 5.2+ with the primitives addon initialised
+// (al_init_primitives_addon) and keyboard/mouse installed.
+//
+//   vg::VgPlatformAllegro5 platform; platform.display = disp; platform.init();
+//   vg::VgRendererAllegro5 renderer; renderer.init();
+//   while (al_get_next_event(queue, &ev)) platform.process_event(ev);
+//   platform.new_frame(); vg::set_display_size(platform.get_display_size());
+//   vg::feed_events(platform.poll_events()); vg::new_frame(); ... vg::render();
+//   renderer.render_draw_data(*vg::get_draw_data()); al_flip_display();
+//
+// Backdrop blur is not available: blur commands show their tint.
+// Header-style; satisfies VgPlatformConcept and VgRendererConcept.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_platform.h"
+#include "vangui/platform/vg_renderer.h"
+
+#if defined(VG_HAS_ALLEGRO5) || defined(VG_BACKEND_ALLEGRO5)
+
+#include <allegro5/allegro.h>
+#include <allegro5/allegro_primitives.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+namespace vg {
+
+// ---------------------------------------------------------------------------
+// Platform
+// ---------------------------------------------------------------------------
+class VgPlatformAllegro5 {
+public:
+    ALLEGRO_DISPLAY* display = nullptr;   // set before init()
+
+    bool init() {
+        if (!display) return false;
+        ALLEGRO_BITMAP* b = al_create_bitmap(8, 8);           // an all-transparent cursor for VgMouseCursor::None
+        if (b) { invisible_cursor_ = al_create_mouse_cursor(b, 0, 0); al_destroy_bitmap(b); }
+        time_base_ = al_get_time();
+        return true;
+    }
+    void shutdown() {
+        if (invisible_cursor_) { al_destroy_mouse_cursor(invisible_cursor_); invisible_cursor_ = nullptr; }
+    }
+    void new_frame() {
+        events_.clear();
+        if (get_current_context())   // what this backend provides
+            get_config().backend_flags = get_config().backend_flags | VgBackendFlags::HasMouseCursors;
+    }
+    std::span<const VgEvent> poll_events() { return events_; }
+
+    /// Feed every ALLEGRO_EVENT from your queue; returns true if VanGUI used it.
+    bool process_event(const ALLEGRO_EVENT& ev) {
+        switch (ev.type) {
+        case ALLEGRO_EVENT_MOUSE_AXES:
+            if (ev.mouse.display != display) return false;
+            events_.push_back(VgEvent::make_mouse_move(static_cast<f32>(ev.mouse.x), static_cast<f32>(ev.mouse.y)));
+            if (ev.mouse.dz != 0 || ev.mouse.dw != 0)
+                events_.push_back(VgEvent::make_mouse_wheel(-static_cast<f32>(ev.mouse.dw), static_cast<f32>(ev.mouse.dz)));
+            return true;
+        case ALLEGRO_EVENT_MOUSE_BUTTON_DOWN:
+        case ALLEGRO_EVENT_MOUSE_BUTTON_UP:
+            if (ev.mouse.display != display || ev.mouse.button < 1 || ev.mouse.button > 5) return false;
+            events_.push_back(VgEvent::make_mouse_move(static_cast<f32>(ev.mouse.x), static_cast<f32>(ev.mouse.y)));
+            events_.push_back(VgEvent::make_mouse_button(static_cast<VgMouseButton>(ev.mouse.button - 1),
+                                                         ev.type == ALLEGRO_EVENT_MOUSE_BUTTON_DOWN));
+            return true;
+        case ALLEGRO_EVENT_TOUCH_MOVE:
+            if (ev.touch.display != display) return false;
+            events_.push_back(VgEvent::make_mouse_move(ev.touch.x, ev.touch.y));
+            return true;
+        case ALLEGRO_EVENT_TOUCH_BEGIN:
+        case ALLEGRO_EVENT_TOUCH_END:
+        case ALLEGRO_EVENT_TOUCH_CANCEL:
+            if (ev.touch.display != display || !ev.touch.primary) return false;
+            events_.push_back(VgEvent::make_mouse_move(ev.touch.x, ev.touch.y));
+            events_.push_back(VgEvent::make_mouse_button(VgMouseButton::Left, ev.type == ALLEGRO_EVENT_TOUCH_BEGIN));
+            return true;
+        case ALLEGRO_EVENT_MOUSE_LEAVE_DISPLAY:
+            if (ev.mouse.display != display) return false;
+            events_.push_back(VgEvent::make_mouse_move(-3.4e38f, -3.4e38f));
+            return true;
+        case ALLEGRO_EVENT_KEY_CHAR:
+            if (ev.keyboard.display != display) return false;
+            if (ev.keyboard.unichar > 0) events_.push_back(VgEvent::make_char(static_cast<u32>(ev.keyboard.unichar)));
+            return true;
+        case ALLEGRO_EVENT_KEY_DOWN:
+        case ALLEGRO_EVENT_KEY_UP:
+            if (ev.keyboard.display != display) return false;
+            if (const VgKey k = map_key(ev.keyboard.keycode); k != VgKey::None)
+                events_.push_back(VgEvent::make_key(k, ev.type == ALLEGRO_EVENT_KEY_DOWN, current_mods()));
+            return true;
+        case ALLEGRO_EVENT_DISPLAY_SWITCH_OUT:
+            if (ev.display.source != display) return false;
+            events_.push_back(VgEvent::make_focus(false));
+            return true;
+        case ALLEGRO_EVENT_DISPLAY_SWITCH_IN:
+            if (ev.display.source != display) return false;
+            events_.push_back(VgEvent::make_focus(true));
+            return true;
+        case ALLEGRO_EVENT_DISPLAY_RESIZE:
+            if (ev.display.source != display) return false;
+            al_acknowledge_resize(display);
+            events_.push_back(VgEvent::make_resize(static_cast<f32>(ev.display.width), static_cast<f32>(ev.display.height)));
+            return true;
+        case ALLEGRO_EVENT_DISPLAY_CLOSE: {
+            if (ev.display.source != display) return false;
+            VgEvent e; e.type = VgEventType::WindowClose; events_.push_back(e);
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    VgVec2 get_display_size() {
+        return {static_cast<f32>(al_get_display_width(display)), static_cast<f32>(al_get_display_height(display))};
+    }
+    VgVec2 get_framebuffer_scale() { return {1.0f, 1.0f}; }
+    f64 get_time_seconds() { return al_get_time() - time_base_; }
+
+    void set_cursor(VgMouseCursor cursor) {
+        if (!backend_may_change_cursor()) return;      // VgConfigFlags::NoMouseCursorChange
+        if (cursor == current_cursor_ || !display) return;
+        current_cursor_ = cursor;
+        if (cursor == VgMouseCursor::None) { if (invisible_cursor_) al_set_mouse_cursor(display, invisible_cursor_); return; }
+        ALLEGRO_SYSTEM_MOUSE_CURSOR id = ALLEGRO_SYSTEM_MOUSE_CURSOR_DEFAULT;
+        switch (cursor) {
+            case VgMouseCursor::TextInput:  id = ALLEGRO_SYSTEM_MOUSE_CURSOR_EDIT; break;
+            case VgMouseCursor::Move:       id = ALLEGRO_SYSTEM_MOUSE_CURSOR_MOVE; break;
+            case VgMouseCursor::ResizeNS:   id = ALLEGRO_SYSTEM_MOUSE_CURSOR_RESIZE_N; break;
+            case VgMouseCursor::ResizeEW:   id = ALLEGRO_SYSTEM_MOUSE_CURSOR_RESIZE_E; break;
+            case VgMouseCursor::ResizeNESW: id = ALLEGRO_SYSTEM_MOUSE_CURSOR_RESIZE_NE; break;
+            case VgMouseCursor::ResizeNWSE: id = ALLEGRO_SYSTEM_MOUSE_CURSOR_RESIZE_NW; break;
+            case VgMouseCursor::Hand:       id = ALLEGRO_SYSTEM_MOUSE_CURSOR_LINK; break;
+            case VgMouseCursor::NotAllowed: id = ALLEGRO_SYSTEM_MOUSE_CURSOR_UNAVAILABLE; break;
+            case VgMouseCursor::Wait:       id = ALLEGRO_SYSTEM_MOUSE_CURSOR_BUSY; break;
+            case VgMouseCursor::Progress:   id = ALLEGRO_SYSTEM_MOUSE_CURSOR_PROGRESS; break;
+            default: break;
+        }
+        al_set_system_mouse_cursor(display, id);
+    }
+
+    void set_clipboard_text(std::string_view text) {
+        clipboard_.assign(text.substr(0, 1u << 24));
+        if (display) al_set_clipboard_text(display, clipboard_.c_str());
+    }
+    std::string_view get_clipboard_text() {
+        if (display) {
+            if (char* s = al_get_clipboard_text(display)) { clipboard_ = s; al_free(s); }
+        }
+        return clipboard_;
+    }
+
+private:
+    std::vector<VgEvent> events_;
+    std::string          clipboard_;
+    ALLEGRO_MOUSE_CURSOR* invisible_cursor_ = nullptr;
+    VgMouseCursor        current_cursor_ = VgMouseCursor::Arrow;
+    double               time_base_ = 0.0;
+
+    static VgModFlags current_mods() {
+        ALLEGRO_KEYBOARD_STATE ks;
+        al_get_keyboard_state(&ks);
+        VgModFlags f = VgModFlags::None;
+        if (al_key_down(&ks, ALLEGRO_KEY_LCTRL) || al_key_down(&ks, ALLEGRO_KEY_RCTRL))   f |= VgModFlags::Ctrl;
+        if (al_key_down(&ks, ALLEGRO_KEY_LSHIFT) || al_key_down(&ks, ALLEGRO_KEY_RSHIFT)) f |= VgModFlags::Shift;
+        if (al_key_down(&ks, ALLEGRO_KEY_ALT) || al_key_down(&ks, ALLEGRO_KEY_ALTGR))     f |= VgModFlags::Alt;
+        if (al_key_down(&ks, ALLEGRO_KEY_LWIN) || al_key_down(&ks, ALLEGRO_KEY_RWIN))     f |= VgModFlags::Super;
+        return f;
+    }
+
+    static VgKey map_key(int k) noexcept {
+        if (k >= ALLEGRO_KEY_A && k <= ALLEGRO_KEY_Z) return static_cast<VgKey>(static_cast<u32>(VgKey::A) + static_cast<u32>(k - ALLEGRO_KEY_A));
+        if (k >= ALLEGRO_KEY_0 && k <= ALLEGRO_KEY_9) return static_cast<VgKey>(static_cast<u32>(VgKey::Num0) + static_cast<u32>(k - ALLEGRO_KEY_0));
+        if (k >= ALLEGRO_KEY_PAD_0 && k <= ALLEGRO_KEY_PAD_9) return static_cast<VgKey>(static_cast<u32>(VgKey::Kp0) + static_cast<u32>(k - ALLEGRO_KEY_PAD_0));
+        if (k >= ALLEGRO_KEY_F1 && k <= ALLEGRO_KEY_F12) return static_cast<VgKey>(static_cast<u32>(VgKey::F1) + static_cast<u32>(k - ALLEGRO_KEY_F1));
+        switch (k) {
+            case ALLEGRO_KEY_TAB: return VgKey::Tab;              case ALLEGRO_KEY_LEFT: return VgKey::LeftArrow;
+            case ALLEGRO_KEY_RIGHT: return VgKey::RightArrow;     case ALLEGRO_KEY_UP: return VgKey::UpArrow;
+            case ALLEGRO_KEY_DOWN: return VgKey::DownArrow;       case ALLEGRO_KEY_PGUP: return VgKey::PageUp;
+            case ALLEGRO_KEY_PGDN: return VgKey::PageDown;        case ALLEGRO_KEY_HOME: return VgKey::Home;
+            case ALLEGRO_KEY_END: return VgKey::End;              case ALLEGRO_KEY_INSERT: return VgKey::Insert;
+            case ALLEGRO_KEY_DELETE: return VgKey::Delete;        case ALLEGRO_KEY_BACKSPACE: return VgKey::Backspace;
+            case ALLEGRO_KEY_SPACE: return VgKey::Space;          case ALLEGRO_KEY_ENTER: return VgKey::Enter;
+            case ALLEGRO_KEY_ESCAPE: return VgKey::Escape;        case ALLEGRO_KEY_QUOTE: return VgKey::Apostrophe;
+            case ALLEGRO_KEY_COMMA: return VgKey::Comma;          case ALLEGRO_KEY_MINUS: return VgKey::Minus;
+            case ALLEGRO_KEY_FULLSTOP: return VgKey::Period;      case ALLEGRO_KEY_SLASH: return VgKey::Slash;
+            case ALLEGRO_KEY_SEMICOLON: return VgKey::Semicolon;  case ALLEGRO_KEY_EQUALS: return VgKey::Equal;
+            case ALLEGRO_KEY_OPENBRACE: return VgKey::LeftBracket; case ALLEGRO_KEY_BACKSLASH: return VgKey::Backslash;
+            case ALLEGRO_KEY_CLOSEBRACE: return VgKey::RightBracket; case ALLEGRO_KEY_TILDE: return VgKey::GraveAccent;
+            case ALLEGRO_KEY_CAPSLOCK: return VgKey::CapsLock;    case ALLEGRO_KEY_SCROLLLOCK: return VgKey::ScrollLock;
+            case ALLEGRO_KEY_NUMLOCK: return VgKey::NumLock;      case ALLEGRO_KEY_PRINTSCREEN: return VgKey::PrintScreen;
+            case ALLEGRO_KEY_PAUSE: return VgKey::Pause;          case ALLEGRO_KEY_PAD_DELETE: return VgKey::KpDecimal;
+            case ALLEGRO_KEY_PAD_SLASH: return VgKey::KpDivide;   case ALLEGRO_KEY_PAD_ASTERISK: return VgKey::KpMultiply;
+            case ALLEGRO_KEY_PAD_MINUS: return VgKey::KpSubtract; case ALLEGRO_KEY_PAD_PLUS: return VgKey::KpAdd;
+            case ALLEGRO_KEY_PAD_ENTER: return VgKey::KpEnter;    case ALLEGRO_KEY_PAD_EQUALS: return VgKey::KpEqual;
+            case ALLEGRO_KEY_LCTRL: return VgKey::LeftControl;    case ALLEGRO_KEY_LSHIFT: return VgKey::LeftShift;
+            case ALLEGRO_KEY_ALT: return VgKey::LeftAlt;          case ALLEGRO_KEY_LWIN: return VgKey::LeftSuper;
+            case ALLEGRO_KEY_RCTRL: return VgKey::RightControl;   case ALLEGRO_KEY_RSHIFT: return VgKey::RightShift;
+            case ALLEGRO_KEY_ALTGR: return VgKey::RightAlt;       case ALLEGRO_KEY_RWIN: return VgKey::RightSuper;
+            case ALLEGRO_KEY_MENU: return VgKey::Menu;
+            default: return VgKey::None;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+class VgRendererAllegro5 {
+public:
+    bool init() {
+        ALLEGRO_VERTEX_ELEMENT elems[] = {
+            {ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_2, static_cast<int>(offsetof(Vertex, pos))},
+            {ALLEGRO_PRIM_TEX_COORD, ALLEGRO_PRIM_FLOAT_2, static_cast<int>(offsetof(Vertex, uv))},
+            {ALLEGRO_PRIM_COLOR_ATTR, 0, static_cast<int>(offsetof(Vertex, col))},
+            {0, 0, 0},
+        };
+        decl_ = al_create_vertex_decl(elems, static_cast<int>(sizeof(Vertex)));
+        return decl_ != nullptr;
+    }
+    void shutdown() {
+        for (ALLEGRO_BITMAP* b : textures_) al_destroy_bitmap(b);
+        textures_.clear();
+        if (decl_) { al_destroy_vertex_decl(decl_); decl_ = nullptr; }
+    }
+    void new_frame() {}
+
+    void render_draw_data(const VgDrawData& dd) {
+        if (!decl_ || !(dd.display_size.x > 0.0f) || !(dd.display_size.y > 0.0f)) return;
+        const ALLEGRO_TRANSFORM last_transform = *al_get_current_transform();
+        const ALLEGRO_TRANSFORM last_projection = *al_get_current_projection_transform();
+        int cx = 0, cy = 0, cw = 0, ch = 0;
+        al_get_clipping_rectangle(&cx, &cy, &cw, &ch);
+        int bop = 0, bsrc = 0, bdst = 0;
+        al_get_blender(&bop, &bsrc, &bdst);
+        setup_render_state(dd);
+        const VgVec2 off = dd.display_pos;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            if (vtx.empty() || idx.empty()) continue;
+            verts_.resize(vtx.size());
+            for (usize i = 0; i < vtx.size(); ++i) {
+                const u8* c = reinterpret_cast<const u8*>(&vtx[i]) + offsetof(VgDrawVert, col);
+                verts_[i].pos[0] = vtx[i].pos.x; verts_[i].pos[1] = vtx[i].pos.y;
+                verts_[i].uv[0] = vtx[i].uv.x;   verts_[i].uv[1] = vtx[i].uv.y;
+                verts_[i].col = al_map_rgba(c[0], c[1], c[2], c[3]);
+            }
+            indices_.resize(idx.size());
+            for (usize i = 0; i < idx.size(); ++i) indices_[i] = static_cast<int>(std::min<usize>(idx[i], vtx.size() - 1));
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgDrawList::is_blur_command(cmd) && !run_blur_handler(*list, cmd)) continue;   // tint only, or set_blur_handler()
+                if (cmd.callback) { cmd.callback(cmd, cmd.user_data); setup_render_state(dd); continue; }
+                if (cmd.elem_count == 0 || static_cast<usize>(cmd.idx_offset) + cmd.elem_count > idx.size()) continue;
+                const f32 x0 = cmd.clip_rect.min.x - off.x, y0 = cmd.clip_rect.min.y - off.y;
+                const f32 x1 = cmd.clip_rect.max.x - off.x, y1 = cmd.clip_rect.max.y - off.y;
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                auto* tex = reinterpret_cast<ALLEGRO_BITMAP*>(static_cast<std::uintptr_t>(static_cast<u64>(cmd.texture_id)));
+                if (tex && !textures_.contains(tex)) continue;
+                al_set_clipping_rectangle(static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1 - x0), static_cast<int>(y1 - y0));
+                al_draw_indexed_prim(verts_.data(), decl_, tex, indices_.data() + cmd.idx_offset, static_cast<int>(cmd.elem_count),
+                                     ALLEGRO_PRIM_TRIANGLE_LIST);
+            }
+        }
+        al_set_blender(bop, bsrc, bdst);
+        al_set_clipping_rectangle(cx, cy, cw, ch);
+        al_use_transform(&last_transform);
+        al_use_projection_transform(&last_projection);
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!pixels || width == 0 || height == 0 || width > 16384 || height > 16384) return VgTextureID::None;
+        const int old_flags = al_get_new_bitmap_flags(), old_format = al_get_new_bitmap_format();
+        al_set_new_bitmap_flags(ALLEGRO_MEMORY_BITMAP | ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
+        al_set_new_bitmap_format(ALLEGRO_PIXEL_FORMAT_ABGR_8888_LE);   // RGBA bytes
+        ALLEGRO_BITMAP* cpu = al_create_bitmap(static_cast<int>(width), static_cast<int>(height));
+        ALLEGRO_BITMAP* gpu = nullptr;
+        if (cpu) {
+            if (ALLEGRO_LOCKED_REGION* lr = al_lock_bitmap(cpu, al_get_bitmap_format(cpu), ALLEGRO_LOCK_WRITEONLY)) {
+                for (u32 y = 0; y < height; ++y)
+                    std::memcpy(static_cast<u8*>(lr->data) + static_cast<std::ptrdiff_t>(lr->pitch) * static_cast<std::ptrdiff_t>(y),
+                                pixels + static_cast<usize>(y) * width * 4, static_cast<usize>(width) * 4);
+                al_unlock_bitmap(cpu);
+                al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
+                al_set_new_bitmap_format(ALLEGRO_PIXEL_FORMAT_ANY_32_WITH_ALPHA);
+                gpu = al_clone_bitmap(cpu);
+            }
+            al_destroy_bitmap(cpu);
+        }
+        al_set_new_bitmap_flags(old_flags);
+        al_set_new_bitmap_format(old_format);
+        if (!gpu) return VgTextureID::None;
+        textures_.insert(gpu);
+        return static_cast<VgTextureID>(reinterpret_cast<std::uintptr_t>(gpu));
+    }
+
+    void destroy_texture(VgTextureID id) {
+        auto* b = reinterpret_cast<ALLEGRO_BITMAP*>(static_cast<std::uintptr_t>(static_cast<u64>(id)));
+        if (b && textures_.erase(b)) al_destroy_bitmap(b);
+    }
+
+private:
+    struct Vertex { float pos[2]; float uv[2]; ALLEGRO_COLOR col; };
+
+    static void setup_render_state(const VgDrawData& dd) {
+        al_set_separate_blender(ALLEGRO_ADD, ALLEGRO_ALPHA, ALLEGRO_INVERSE_ALPHA, ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_INVERSE_ALPHA);
+        ALLEGRO_TRANSFORM t;
+        al_identity_transform(&t);
+        al_use_transform(&t);
+        al_orthographic_transform(&t, dd.display_pos.x, dd.display_pos.y, 1.0f, dd.display_pos.x + dd.display_size.x,
+                                  dd.display_pos.y + dd.display_size.y, -1.0f);
+        al_use_projection_transform(&t);
+    }
+
+    ALLEGRO_VERTEX_DECL* decl_ = nullptr;
+    std::vector<Vertex>  verts_;
+    std::vector<int>     indices_;
+    std::unordered_set<ALLEGRO_BITMAP*> textures_;
+};
+
+static_assert(VgPlatformConcept<VgPlatformAllegro5>, "VgPlatformAllegro5 must satisfy VgPlatformConcept");
+static_assert(VgRendererConcept<VgRendererAllegro5>, "VgRendererAllegro5 must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_ALLEGRO5 || VG_BACKEND_ALLEGRO5

@@ -1,0 +1,563 @@
+// =============================================================================
+// VanGUI 2.0 — WebGPU Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_wgpu. Satisfies VgRendererConcept for the
+// WebGPU C API (Dawn, wgpu-native, Emscripten's emdawnwebgpu).
+//
+// The application owns the device, the queue and the render pass. Each frame:
+//
+//     renderer.pass_encoder = pass;       // inside wgpuCommandEncoderBeginRenderPass
+//     renderer.new_frame();
+//     renderer.render_draw_data(*vg::get_draw_data());
+//
+// Header version: written against the standard webgpu.h (WGPUStringView,
+// WGPUShaderSourceWGSL, WGPUTexelCopyTextureInfo). The pre-2025 names
+// (WGPUShaderModuleWGSLDescriptor, WGPUImageCopyTexture, char* labels) are
+// selected automatically when the header has no WGPU_STRLEN, or by defining
+// VG_WEBGPU_LEGACY_API.
+//
+// Behaviour: draw callbacks run and the state is re-applied after each one;
+// add_sampler_filter() switches between a linear and a nearest sampler;
+// backdrop blur commands show their tint (or run set_blur_handler()); scissors
+// are clamped to the target (WebGPU rejects anything outside it); unknown
+// texture ids are skipped; texture slots are reused. WebGPU objects are
+// reference counted, so a texture released while a pass still uses it stays
+// alive until that pass has been submitted.
+//
+// Limitation shared with 1.x: one projection uniform, so one
+// render_draw_data() per submitted command buffer (no multi-viewport).
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+
+#if defined(VG_HAS_WEBGPU) || defined(VG_BACKEND_WEBGPU)
+
+#include <webgpu/webgpu.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#if !defined(WGPU_STRLEN) && !defined(VG_WEBGPU_LEGACY_API)
+#define VG_WEBGPU_LEGACY_API
+#endif
+
+namespace vg {
+
+namespace wgpu_detail {
+
+inline constexpr const char* k_wgsl = R"(
+struct Uniforms {
+    scale: vec2<f32>,
+    translate: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var tex_sampler: sampler;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+
+struct VertexInput {
+    @location(0) position: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4<f32>(in.position * uniforms.scale + uniforms.translate, 0.0, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return in.color * textureSample(tex, tex_sampler, in.uv);
+}
+)";
+
+#if defined(VG_WEBGPU_LEGACY_API)
+using Label = const char*;
+inline Label str(const char* s) noexcept { return s; }
+using TexelCopyTextureInfo = WGPUImageCopyTexture;
+using TexelCopyBufferLayout = WGPUTextureDataLayout;
+using BufferUsage = WGPUBufferUsageFlags;
+inline WGPUShaderModule create_shader(WGPUDevice device, const char* code) {
+    WGPUShaderModuleWGSLDescriptor wgsl{};
+    wgsl.chain.sType = WGPUSType_ShaderModuleWGSLDescriptor;
+    wgsl.code = code;
+    WGPUShaderModuleDescriptor desc{};
+    desc.nextInChain = &wgsl.chain;
+    return wgpuDeviceCreateShaderModule(device, &desc);
+}
+#else
+using Label = WGPUStringView;
+inline Label str(const char* s) noexcept { return WGPUStringView{s, s ? std::strlen(s) : 0}; }
+using TexelCopyTextureInfo = WGPUTexelCopyTextureInfo;
+using TexelCopyBufferLayout = WGPUTexelCopyBufferLayout;
+using BufferUsage = WGPUBufferUsage;
+inline WGPUShaderModule create_shader(WGPUDevice device, const char* code) {
+    WGPUShaderSourceWGSL wgsl{};
+    wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wgsl.code = str(code);
+    WGPUShaderModuleDescriptor desc{};
+    desc.nextInChain = &wgsl.chain;
+    return wgpuDeviceCreateShaderModule(device, &desc);
+}
+#endif
+
+} // namespace wgpu_detail
+
+struct VgWgpuFrameResources {
+    WGPUBuffer vtx_buffer = nullptr;
+    WGPUBuffer idx_buffer = nullptr;
+    u64        vtx_size   = 0;      // capacity in bytes
+    u64        idx_size   = 0;
+};
+
+struct VgWgpuTexture {
+    WGPUTexture     texture    = nullptr;
+    WGPUTextureView view       = nullptr;
+    WGPUBindGroup   bind_group = nullptr;   // group 1: the texture
+    bool            in_use     = false;
+};
+
+class VgRendererWebGPU {
+public:
+    VgRendererWebGPU() = default;
+    VgRendererWebGPU(const VgRendererWebGPU&) = delete;
+    VgRendererWebGPU& operator=(const VgRendererWebGPU&) = delete;
+    ~VgRendererWebGPU() { shutdown(); }
+
+    // Must be set before init()
+    WGPUDevice            device       = nullptr;
+    WGPUQueue             queue        = nullptr;
+    WGPUTextureFormat     color_format = WGPUTextureFormat_BGRA8Unorm;   // format of the pass's colour attachment
+    WGPUTextureFormat     depth_format = WGPUTextureFormat_Undefined;    // set when the pass has a depth attachment
+    u32                   sample_count = 1;                              // MSAA sample count of the pass
+    u32                   frames_in_flight = 2;
+    // Set every frame, inside the render pass
+    WGPURenderPassEncoder pass_encoder = nullptr;
+    /// Size of the pass's attachments in pixels; 0 = display_size * framebuffer_scale.
+    u32                   framebuffer_width  = 0;
+    u32                   framebuffer_height = 0;
+
+    static constexpr u32 k_max_textures = 4096;
+    static constexpr u32 k_max_texture_size = 8192;     // WebGPU's guaranteed maxTextureDimension2D
+
+    bool init() {
+        if (!device || !queue) return false;
+        if (pipeline_) return true;
+        frame_resources_.assign(std::max<u32>(frames_in_flight, 1u), VgWgpuFrameResources{});
+        if (!create_device_objects()) { shutdown(); return false; }
+        return true;
+    }
+
+    void shutdown() {
+        destroy_device_objects();
+        for (VgWgpuFrameResources& fr : frame_resources_) {
+            if (fr.vtx_buffer) wgpuBufferRelease(fr.vtx_buffer);
+            if (fr.idx_buffer) wgpuBufferRelease(fr.idx_buffer);
+        }
+        frame_resources_.clear();
+        for (VgWgpuTexture& tex : textures_) release_texture(tex);
+        textures_.clear();
+        free_slots_.clear();
+        frame_index_ = 0;
+    }
+
+    void new_frame() {
+        if (!pipeline_ && device && queue && !frame_resources_.empty()) (void)create_device_objects();
+        ++frame_index_;
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!device || !queue || !texture_layout_ || !pixels || width == 0 || height == 0 ||
+            width > k_max_texture_size || height > k_max_texture_size)
+            return VgTextureID::None;
+        if (free_slots_.empty() && textures_.size() >= k_max_textures) return VgTextureID::None;
+
+        VgWgpuTexture tex;
+        WGPUTextureDescriptor td{};
+        td.size.width = width;
+        td.size.height = height;
+        td.size.depthOrArrayLayers = 1;
+        td.mipLevelCount = 1;
+        td.sampleCount = 1;
+        td.dimension = WGPUTextureDimension_2D;
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        tex.texture = wgpuDeviceCreateTexture(device, &td);
+        if (!tex.texture) return VgTextureID::None;
+
+        wgpu_detail::TexelCopyTextureInfo dst{};
+        dst.texture = tex.texture;
+        dst.mipLevel = 0;
+        dst.aspect = WGPUTextureAspect_All;
+        wgpu_detail::TexelCopyBufferLayout layout{};
+        layout.offset = 0;
+        layout.bytesPerRow = width * 4u;
+        layout.rowsPerImage = height;
+        const WGPUExtent3D extent{width, height, 1};
+        wgpuQueueWriteTexture(queue, &dst, pixels, static_cast<usize>(width) * height * 4u, &layout, &extent);
+
+        WGPUTextureViewDescriptor vd{};
+        vd.format = WGPUTextureFormat_RGBA8Unorm;
+        vd.dimension = WGPUTextureViewDimension_2D;
+        vd.baseMipLevel = 0;
+        vd.mipLevelCount = 1;
+        vd.baseArrayLayer = 0;
+        vd.arrayLayerCount = 1;
+        vd.aspect = WGPUTextureAspect_All;
+        tex.view = wgpuTextureCreateView(tex.texture, &vd);
+
+        WGPUBindGroupEntry entry{};
+        entry.binding = 0;
+        entry.textureView = tex.view;
+        WGPUBindGroupDescriptor bd{};
+        bd.layout = texture_layout_;
+        bd.entryCount = 1;
+        bd.entries = &entry;
+        tex.bind_group = tex.view ? wgpuDeviceCreateBindGroup(device, &bd) : nullptr;
+        if (!tex.view || !tex.bind_group) { release_texture(tex); return VgTextureID::None; }
+        tex.in_use = true;
+
+        u32 slot;
+        if (!free_slots_.empty()) {
+            slot = free_slots_.back();
+            free_slots_.pop_back();
+            textures_[slot] = tex;
+        } else {
+            slot = static_cast<u32>(textures_.size());
+            textures_.push_back(tex);
+        }
+        return static_cast<VgTextureID>(static_cast<u64>(slot) + 1u);
+    }
+
+    void destroy_texture(VgTextureID tex_id) {
+        const u64 raw = static_cast<u64>(tex_id);
+        if (raw == 0 || raw > textures_.size()) return;
+        VgWgpuTexture& tex = textures_[raw - 1];
+        if (!tex.in_use) return;
+        release_texture(tex);       // a pass that already references it keeps it alive
+        free_slots_.push_back(static_cast<u32>(raw - 1));
+    }
+
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size() - free_slots_.size(); }
+
+    void render_draw_data(const VgDrawData& dd) {
+        if (!pass_encoder || !pipeline_ || !queue || frame_resources_.empty()) return;
+        const f32 fb_w_f = dd.display_size.x * dd.framebuffer_scale.x;
+        const f32 fb_h_f = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w_f >= 1.0f) || !(fb_h_f >= 1.0f) || !std::isfinite(fb_w_f) || !std::isfinite(fb_h_f)) return;
+        const u32 fb_w = framebuffer_width ? framebuffer_width : static_cast<u32>(fb_w_f);
+        const u32 fb_h = framebuffer_height ? framebuffer_height : static_cast<u32>(fb_h_f);
+
+        // One vertex and one index buffer for the whole frame; indices are
+        // rebased so every command draws with base vertex 0.
+        vtx_scratch_.clear();
+        idx_scratch_.clear();
+        VgDrawIdx base = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto v = list->vertices();
+            vtx_scratch_.insert(vtx_scratch_.end(), v.begin(), v.end());
+            for (VgDrawIdx i : list->indices()) idx_scratch_.push_back(i + base);
+            base += static_cast<VgDrawIdx>(v.size());
+        }
+        if (vtx_scratch_.empty() || idx_scratch_.empty()) return;
+
+        VgWgpuFrameResources& fr = frame_resources_[frame_index_ % frame_resources_.size()];
+        // wgpuQueueWriteBuffer needs sizes that are multiples of 4.
+        const u64 vtx_bytes = align4(static_cast<u64>(vtx_scratch_.size()) * sizeof(VgDrawVert));
+        const u64 idx_bytes = align4(static_cast<u64>(idx_scratch_.size()) * sizeof(VgDrawIdx));
+        if (!grow(fr.vtx_buffer, fr.vtx_size, vtx_bytes, WGPUBufferUsage_Vertex) ||
+            !grow(fr.idx_buffer, fr.idx_size, idx_bytes, WGPUBufferUsage_Index))
+            return;
+        static_assert(sizeof(VgDrawVert) % 4 == 0 && sizeof(VgDrawIdx) % 4 == 0,
+                      "vertex and index sizes must be multiples of 4 for wgpuQueueWriteBuffer");
+        wgpuQueueWriteBuffer(queue, fr.vtx_buffer, 0, vtx_scratch_.data(), static_cast<usize>(vtx_bytes));
+        wgpuQueueWriteBuffer(queue, fr.idx_buffer, 0, idx_scratch_.data(), static_cast<usize>(idx_bytes));
+
+        // Clip space is y-up: flip here instead of in the shader.
+        const f32 uniforms[4] = {
+            2.0f / dd.display_size.x, -2.0f / dd.display_size.y,
+            -1.0f - dd.display_pos.x * (2.0f / dd.display_size.x),
+            1.0f + dd.display_pos.y * (2.0f / dd.display_size.y),
+        };
+        wgpuQueueWriteBuffer(queue, uniform_buffer_, 0, uniforms, sizeof(uniforms));
+
+        bool nearest = false;
+        auto setup_state = [&] {
+            wgpuRenderPassEncoderSetPipeline(pass_encoder, pipeline_);
+            wgpuRenderPassEncoderSetVertexBuffer(pass_encoder, 0, fr.vtx_buffer, 0, vtx_bytes);
+            wgpuRenderPassEncoderSetIndexBuffer(pass_encoder, fr.idx_buffer, WGPUIndexFormat_Uint32, 0, idx_bytes);
+            wgpuRenderPassEncoderSetViewport(pass_encoder, 0.0f, 0.0f, static_cast<f32>(fb_w), static_cast<f32>(fb_h), 0.0f, 1.0f);
+            const WGPUColor blend_constant{0.0, 0.0, 0.0, 0.0};
+            wgpuRenderPassEncoderSetBlendConstant(pass_encoder, &blend_constant);
+            wgpuRenderPassEncoderSetBindGroup(pass_encoder, 0, nearest ? common_nearest_ : common_linear_, 0, nullptr);
+        };
+        setup_state();
+
+        const VgVec2 clip_off = dd.display_pos;
+        const VgVec2 clip_scale = dd.framebuffer_scale;
+        u32 idx_base = 0;
+        WGPUBindGroup bound = nullptr;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            if (nearest) { nearest = false; setup_state(); }        // every list starts linear
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                    nearest = filter == VgSamplerFilter::Nearest;
+                    wgpuRenderPassEncoderSetBindGroup(pass_encoder, 0, nearest ? common_nearest_ : common_linear_, 0, nullptr);
+                    continue;
+                }
+                if (cmd.callback) {
+                    if (VgDrawList::is_blur_command(cmd)) (void)run_blur_handler(*list, cmd);   // tint only, or set_blur_handler()
+                    else cmd.callback(cmd, cmd.user_data);
+                    setup_state();                                  // the callback may have changed any state
+                    bound = nullptr;
+                    continue;
+                }
+                if (cmd.elem_count == 0) continue;
+                // WebGPU validation rejects a scissor that leaves the attachment.
+                const f32 x0 = std::clamp((cmd.clip_rect.min.x - clip_off.x) * clip_scale.x, 0.0f, static_cast<f32>(fb_w));
+                const f32 y0 = std::clamp((cmd.clip_rect.min.y - clip_off.y) * clip_scale.y, 0.0f, static_cast<f32>(fb_h));
+                const f32 x1 = std::clamp((cmd.clip_rect.max.x - clip_off.x) * clip_scale.x, 0.0f, static_cast<f32>(fb_w));
+                const f32 y1 = std::clamp((cmd.clip_rect.max.y - clip_off.y) * clip_scale.y, 0.0f, static_cast<f32>(fb_h));
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                const u32 sx = static_cast<u32>(x0), sy = static_cast<u32>(y0);
+                const u32 sw = static_cast<u32>(x1) - sx, sh = static_cast<u32>(y1) - sy;
+                if (sw == 0 || sh == 0) continue;
+                wgpuRenderPassEncoderSetScissorRect(pass_encoder, sx, sy, sw, sh);
+
+                const u64 tex = static_cast<u64>(cmd.texture_id);
+                if (tex == 0 || tex > textures_.size() || !textures_[tex - 1].in_use) continue;   // unknown texture: skip
+                const WGPUBindGroup group = textures_[tex - 1].bind_group;
+                if (group != bound) {
+                    wgpuRenderPassEncoderSetBindGroup(pass_encoder, 1, group, 0, nullptr);
+                    bound = group;
+                }
+                wgpuRenderPassEncoderDrawIndexed(pass_encoder, cmd.elem_count, 1, cmd.idx_offset + idx_base,
+                                                 static_cast<i32>(cmd.vtx_offset), 0);
+            }
+            idx_base += static_cast<u32>(list->indices().size());
+        }
+        // Leave a full-target scissor for whatever the application draws next.
+        wgpuRenderPassEncoderSetScissorRect(pass_encoder, 0, 0, fb_w, fb_h);
+    }
+
+private:
+    static constexpr u64 align4(u64 n) noexcept { return (n + 3u) & ~static_cast<u64>(3u); }
+
+    bool grow(WGPUBuffer& buffer, u64& capacity, u64 needed, wgpu_detail::BufferUsage usage) {
+        if (buffer && capacity >= needed) return true;
+        if (buffer) { wgpuBufferRelease(buffer); buffer = nullptr; }   // an encoded pass keeps its own reference
+        capacity = align4(needed + needed / 2 + 4096);
+        WGPUBufferDescriptor bd{};
+        bd.size = capacity;
+        bd.usage = usage | WGPUBufferUsage_CopyDst;
+        buffer = wgpuDeviceCreateBuffer(device, &bd);
+        if (!buffer) { capacity = 0; return false; }
+        return true;
+    }
+
+    static void release_texture(VgWgpuTexture& tex) {
+        if (tex.bind_group) wgpuBindGroupRelease(tex.bind_group);
+        if (tex.view)       wgpuTextureViewRelease(tex.view);
+        if (tex.texture)    wgpuTextureRelease(tex.texture);
+        tex = {};
+    }
+
+    WGPUBindGroup make_common_group(WGPUSampler sampler) {
+        WGPUBindGroupEntry entries[2] = {};
+        entries[0].binding = 0;
+        entries[0].buffer = uniform_buffer_;
+        entries[0].offset = 0;
+        entries[0].size = 16;
+        entries[1].binding = 1;
+        entries[1].sampler = sampler;
+        WGPUBindGroupDescriptor bd{};
+        bd.layout = common_layout_;
+        bd.entryCount = 2;
+        bd.entries = entries;
+        return wgpuDeviceCreateBindGroup(device, &bd);
+    }
+
+    bool create_device_objects() {
+        shader_module_ = wgpu_detail::create_shader(device, wgpu_detail::k_wgsl);
+        if (!shader_module_) return false;
+
+        WGPUSamplerDescriptor sd{};
+        sd.addressModeU = WGPUAddressMode_ClampToEdge;
+        sd.addressModeV = WGPUAddressMode_ClampToEdge;
+        sd.addressModeW = WGPUAddressMode_ClampToEdge;
+        sd.minFilter = WGPUFilterMode_Linear;
+        sd.magFilter = WGPUFilterMode_Linear;
+        sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
+        sd.lodMinClamp = 0.0f;
+        sd.lodMaxClamp = 32.0f;
+        sd.maxAnisotropy = 1;
+        sampler_linear_ = wgpuDeviceCreateSampler(device, &sd);
+        sd.minFilter = WGPUFilterMode_Nearest;
+        sd.magFilter = WGPUFilterMode_Nearest;
+        sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+        sampler_nearest_ = wgpuDeviceCreateSampler(device, &sd);
+
+        WGPUBufferDescriptor ub{};
+        ub.size = 16;                                   // scale.xy, translate.xy
+        ub.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        uniform_buffer_ = wgpuDeviceCreateBuffer(device, &ub);
+        if (!sampler_linear_ || !sampler_nearest_ || !uniform_buffer_) return false;
+
+        // Group 0: projection + sampler. Group 1: the texture.
+        WGPUBindGroupLayoutEntry common[2] = {};
+        common[0].binding = 0;
+        common[0].visibility = WGPUShaderStage_Vertex;
+        common[0].buffer.type = WGPUBufferBindingType_Uniform;
+        common[0].buffer.minBindingSize = 16;
+        common[1].binding = 1;
+        common[1].visibility = WGPUShaderStage_Fragment;
+        common[1].sampler.type = WGPUSamplerBindingType_Filtering;
+        WGPUBindGroupLayoutDescriptor cl{};
+        cl.entryCount = 2;
+        cl.entries = common;
+        common_layout_ = wgpuDeviceCreateBindGroupLayout(device, &cl);
+
+        WGPUBindGroupLayoutEntry texture{};
+        texture.binding = 0;
+        texture.visibility = WGPUShaderStage_Fragment;
+        texture.texture.sampleType = WGPUTextureSampleType_Float;
+        texture.texture.viewDimension = WGPUTextureViewDimension_2D;
+        WGPUBindGroupLayoutDescriptor tl{};
+        tl.entryCount = 1;
+        tl.entries = &texture;
+        texture_layout_ = wgpuDeviceCreateBindGroupLayout(device, &tl);
+        if (!common_layout_ || !texture_layout_) return false;
+
+        const WGPUBindGroupLayout layouts[2] = {common_layout_, texture_layout_};
+        WGPUPipelineLayoutDescriptor pl{};
+        pl.bindGroupLayoutCount = 2;
+        pl.bindGroupLayouts = layouts;
+        pipeline_layout_ = wgpuDeviceCreatePipelineLayout(device, &pl);
+        if (!pipeline_layout_) return false;
+
+        common_linear_ = make_common_group(sampler_linear_);
+        common_nearest_ = make_common_group(sampler_nearest_);
+        if (!common_linear_ || !common_nearest_) return false;
+
+        WGPUVertexAttribute attrs[3] = {};
+        attrs[0].format = WGPUVertexFormat_Float32x2;
+        attrs[0].offset = offsetof(VgDrawVert, pos);
+        attrs[0].shaderLocation = 0;
+        attrs[1].format = WGPUVertexFormat_Float32x2;
+        attrs[1].offset = offsetof(VgDrawVert, uv);
+        attrs[1].shaderLocation = 1;
+        attrs[2].format = WGPUVertexFormat_Unorm8x4;
+        attrs[2].offset = offsetof(VgDrawVert, col);
+        attrs[2].shaderLocation = 2;
+        WGPUVertexBufferLayout vbl{};
+        vbl.arrayStride = sizeof(VgDrawVert);
+        vbl.stepMode = WGPUVertexStepMode_Vertex;
+        vbl.attributeCount = 3;
+        vbl.attributes = attrs;
+
+        WGPUBlendState blend{};
+        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_One;
+        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+        WGPUColorTargetState target{};
+        target.format = color_format;
+        target.blend = &blend;
+        target.writeMask = WGPUColorWriteMask_All;
+        WGPUFragmentState fragment{};
+        fragment.module = shader_module_;
+        fragment.entryPoint = wgpu_detail::str("fs_main");
+        fragment.targetCount = 1;
+        fragment.targets = &target;
+
+        // A pass with a depth attachment needs a matching (inert) depth state.
+        WGPUDepthStencilState depth{};
+        depth.format = depth_format;
+#if defined(VG_WEBGPU_LEGACY_API)
+        depth.depthWriteEnabled = false;
+#else
+        depth.depthWriteEnabled = WGPUOptionalBool_False;
+#endif
+        depth.depthCompare = WGPUCompareFunction_Always;
+        depth.stencilFront.compare = WGPUCompareFunction_Always;
+        depth.stencilFront.failOp = WGPUStencilOperation_Keep;
+        depth.stencilFront.depthFailOp = WGPUStencilOperation_Keep;
+        depth.stencilFront.passOp = WGPUStencilOperation_Keep;
+        depth.stencilBack = depth.stencilFront;
+
+        WGPURenderPipelineDescriptor rp{};
+        rp.layout = pipeline_layout_;
+        rp.vertex.module = shader_module_;
+        rp.vertex.entryPoint = wgpu_detail::str("vs_main");
+        rp.vertex.bufferCount = 1;
+        rp.vertex.buffers = &vbl;
+        rp.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rp.primitive.stripIndexFormat = WGPUIndexFormat_Undefined;
+        rp.primitive.frontFace = WGPUFrontFace_CW;
+        rp.primitive.cullMode = WGPUCullMode_None;
+        rp.depthStencil = depth_format != WGPUTextureFormat_Undefined ? &depth : nullptr;
+        rp.multisample.count = std::max<u32>(sample_count, 1u);
+        rp.multisample.mask = ~0u;
+        rp.multisample.alphaToCoverageEnabled = false;
+        rp.fragment = &fragment;
+        pipeline_ = wgpuDeviceCreateRenderPipeline(device, &rp);
+        if (!pipeline_) debug_log("webgpu: wgpuDeviceCreateRenderPipeline failed");
+        return pipeline_ != nullptr;
+    }
+
+    void destroy_device_objects() {
+        if (pipeline_)        { wgpuRenderPipelineRelease(pipeline_);        pipeline_ = nullptr; }
+        if (common_linear_)   { wgpuBindGroupRelease(common_linear_);        common_linear_ = nullptr; }
+        if (common_nearest_)  { wgpuBindGroupRelease(common_nearest_);       common_nearest_ = nullptr; }
+        if (pipeline_layout_) { wgpuPipelineLayoutRelease(pipeline_layout_); pipeline_layout_ = nullptr; }
+        if (common_layout_)   { wgpuBindGroupLayoutRelease(common_layout_);  common_layout_ = nullptr; }
+        if (texture_layout_)  { wgpuBindGroupLayoutRelease(texture_layout_); texture_layout_ = nullptr; }
+        if (shader_module_)   { wgpuShaderModuleRelease(shader_module_);     shader_module_ = nullptr; }
+        if (sampler_linear_)  { wgpuSamplerRelease(sampler_linear_);         sampler_linear_ = nullptr; }
+        if (sampler_nearest_) { wgpuSamplerRelease(sampler_nearest_);        sampler_nearest_ = nullptr; }
+        if (uniform_buffer_)  { wgpuBufferRelease(uniform_buffer_);          uniform_buffer_ = nullptr; }
+    }
+
+    WGPURenderPipeline  pipeline_        = nullptr;
+    WGPUShaderModule    shader_module_   = nullptr;
+    WGPUPipelineLayout  pipeline_layout_ = nullptr;
+    WGPUBindGroupLayout common_layout_   = nullptr;
+    WGPUBindGroupLayout texture_layout_  = nullptr;
+    WGPUBindGroup       common_linear_   = nullptr;
+    WGPUBindGroup       common_nearest_  = nullptr;
+    WGPUSampler         sampler_linear_  = nullptr;
+    WGPUSampler         sampler_nearest_ = nullptr;
+    WGPUBuffer          uniform_buffer_  = nullptr;
+
+    std::vector<VgWgpuFrameResources> frame_resources_;
+    u64 frame_index_ = 0;
+
+    std::vector<VgWgpuTexture> textures_;
+    std::vector<u32>           free_slots_;
+    std::vector<VgDrawVert>    vtx_scratch_;
+    std::vector<VgDrawIdx>     idx_scratch_;
+};
+
+static_assert(VgRendererConcept<VgRendererWebGPU>,
+              "VgRendererWebGPU must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_WEBGPU || VG_BACKEND_WEBGPU

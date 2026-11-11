@@ -1,0 +1,755 @@
+// =============================================================================
+// VanGUI 2.0 — Software (CPU) Renderer Backend — implementation
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Triangle rasterizer: edge functions with the top-left fill rule, sampling at
+// pixel centers, barycentric interpolation of UV + color, bilinear texture
+// sampling, straight-alpha "over" blending (same math as the GPU backends).
+// PNG output uses a small built-in DEFLATE encoder (LZ77 + fixed Huffman).
+// =============================================================================
+
+#include "vangui/core/vg_file.h"
+#include "vg_renderer_software.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace vg {
+
+bool VgRendererSoftware::init() { return true; }
+void VgRendererSoftware::shutdown() { textures_.clear(); framebuffer_.clear(); width_ = height_ = 0; }
+
+void VgRendererSoftware::resize(u32 w, u32 h) {
+    width_ = std::min(w, 16384u);
+    height_ = std::min(h, 16384u);
+    framebuffer_.assign(static_cast<usize>(width_) * height_ * 4, 0);
+}
+
+void VgRendererSoftware::new_frame() {
+    triangles_ = 0;
+    blurs_ = 0;
+    for (usize i = 0; i < framebuffer_.size(); i += 4) {
+        framebuffer_[i + 0] = clear_color_.r();
+        framebuffer_[i + 1] = clear_color_.g();
+        framebuffer_[i + 2] = clear_color_.b();
+        framebuffer_[i + 3] = clear_color_.a();
+    }
+}
+
+VgTextureID VgRendererSoftware::create_texture(u32 w, u32 h, const u8* rgba) {
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || !rgba) return VgTextureID::None;
+    Texture t;
+    t.w = w; t.h = h;
+    t.rgba.assign(rgba, rgba + static_cast<usize>(w) * h * 4);
+    const u64 id = next_texture_++;
+    textures_[id] = std::move(t);
+    return static_cast<VgTextureID>(id);
+}
+
+void VgRendererSoftware::destroy_texture(VgTextureID id) { textures_.erase(static_cast<u64>(id)); }
+
+bool VgRendererSoftware::register_texture(VgTextureID id, u32 w, u32 h, const u8* rgba) {
+    if (id == VgTextureID::None || w == 0 || h == 0 || w > 16384 || h > 16384 || !rgba) return false;
+    Texture t;
+    t.w = w; t.h = h;
+    t.rgba.assign(rgba, rgba + static_cast<usize>(w) * h * 4);
+    textures_[static_cast<u64>(id)] = std::move(t);
+    return true;
+}
+
+void VgRendererSoftware::upload_font_atlas(VgFontAtlas& atlas) {
+    if (!atlas.is_built()) (void)atlas.build();
+    if (atlas.tex_id() != VgTextureID::None) destroy_texture(atlas.tex_id());
+    atlas.set_tex_id(create_texture(atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data()));
+}
+
+VgColor VgRendererSoftware::pixel(u32 x, u32 y) const noexcept {
+    if (x >= width_ || y >= height_) return VgColor{0u};
+    const usize i = (static_cast<usize>(y) * width_ + x) * 4;
+    return VgColor{framebuffer_[i], framebuffer_[i + 1], framebuffer_[i + 2], framebuffer_[i + 3]};
+}
+
+// ---------------------------------------------------------------------------
+// Rasterization
+// ---------------------------------------------------------------------------
+namespace {
+struct Rgba { f32 r, g, b, a; };
+
+
+inline Rgba texel(const u8* px, u32 w, u32 h, i32 x, i32 y) noexcept {
+    x = std::clamp(x, 0, static_cast<i32>(w) - 1);
+    y = std::clamp(y, 0, static_cast<i32>(h) - 1);
+    const u8* p = px + (static_cast<usize>(y) * w + static_cast<usize>(x)) * 4;
+    return {p[0] * (1.0f / 255.0f), p[1] * (1.0f / 255.0f), p[2] * (1.0f / 255.0f), p[3] * (1.0f / 255.0f)};
+}
+
+inline Rgba bilinear(const u8* px, u32 w, u32 h, f32 u, f32 v) noexcept {
+    const f32 x = u * static_cast<f32>(w) - 0.5f, y = v * static_cast<f32>(h) - 0.5f;
+    const f32 fx = std::floor(x), fy = std::floor(y);
+    const f32 tx = x - fx, ty = y - fy;
+    const i32 ix = static_cast<i32>(fx), iy = static_cast<i32>(fy);
+    const Rgba a = texel(px, w, h, ix, iy), b = texel(px, w, h, ix + 1, iy);
+    const Rgba c = texel(px, w, h, ix, iy + 1), d = texel(px, w, h, ix + 1, iy + 1);
+    auto mix = [&](f32 p, f32 q, f32 r, f32 s) { return (p * (1 - tx) + q * tx) * (1 - ty) + (r * (1 - tx) + s * tx) * ty; };
+    return {mix(a.r, b.r, c.r, d.r), mix(a.g, b.g, c.g, d.g), mix(a.b, b.b, c.b, d.b), mix(a.a, b.a, c.a, d.a)};
+}
+
+inline Rgba nearest(const u8* px, u32 w, u32 h, f32 u, f32 v) noexcept {
+    return texel(px, w, h, static_cast<i32>(std::floor(u * static_cast<f32>(w))), static_cast<i32>(std::floor(v * static_cast<f32>(h))));
+}
+
+inline Rgba sample_tex(bool point, const u8* px, u32 w, u32 h, f32 u, f32 v) noexcept {
+    if (!std::isfinite(u) || !std::isfinite(v)) return texel(px, w, h, 0, 0);
+    return point ? nearest(px, w, h, u, v) : bilinear(px, w, h, u, v);
+}
+
+inline f32 edge(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) noexcept {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+} // namespace
+
+void VgRendererSoftware::draw_triangle(const VgDrawVert& v0, const VgDrawVert& v1, const VgDrawVert& v2,
+                                       const Texture* tex, i32 cx0, i32 cy0, i32 cx1, i32 cy1) {
+    f32 area = edge(v0.pos.x, v0.pos.y, v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y);
+    if (std::abs(area) < 1e-8f) return;
+    const VgDrawVert* a = &v0;
+    const VgDrawVert* b = &v1;
+    const VgDrawVert* c = &v2;
+    if (area < 0.0f) { std::swap(b, c); area = -area; }   // normalize winding
+
+    const i32 x0 = std::max(cx0, static_cast<i32>(std::floor(std::min({a->pos.x, b->pos.x, c->pos.x}))));
+    const i32 y0 = std::max(cy0, static_cast<i32>(std::floor(std::min({a->pos.y, b->pos.y, c->pos.y}))));
+    const i32 x1 = std::min(cx1, static_cast<i32>(std::ceil(std::max({a->pos.x, b->pos.x, c->pos.x}))));
+    const i32 y1 = std::min(cy1, static_cast<i32>(std::ceil(std::max({a->pos.y, b->pos.y, c->pos.y}))));
+    if (x0 >= x1 || y0 >= y1) return;
+    ++triangles_;
+
+    const f32 inv = 1.0f / area;
+    const auto col = [](VgColor k) { return Rgba{k.r() / 255.0f, k.g() / 255.0f, k.b() / 255.0f, k.a() / 255.0f}; };
+    const Rgba ca = col(a->col), cb = col(b->col), cc = col(c->col);
+    const bool flat = a->col == b->col && b->col == c->col;
+    const bool uv_const = a->uv == b->uv && b->uv == c->uv;
+    Rgba tconst{1, 1, 1, 1};
+    if (tex && uv_const) tconst = sample_tex(nearest_, tex->rgba.data(), tex->w, tex->h, a->uv.x, a->uv.y);
+
+    // Top-left rule bias: pixels exactly on a right/bottom edge are excluded.
+    auto bias = [](const VgVec2& p, const VgVec2& q) {
+        const f32 dy = q.y - p.y, dx = q.x - p.x;
+        const bool top_left = (dy > 0.0f) || (dy == 0.0f && dx < 0.0f);
+        return top_left ? 0.0f : -1e-6f;
+    };
+    const f32 b0 = bias(b->pos, c->pos), b1 = bias(c->pos, a->pos), b2 = bias(a->pos, b->pos);
+
+    for (i32 y = y0; y < y1; ++y) {
+        const f32 py = static_cast<f32>(y) + 0.5f;
+        u8* row = framebuffer_.data() + static_cast<usize>(y) * width_ * 4;
+        for (i32 x = x0; x < x1; ++x) {
+            const f32 px = static_cast<f32>(x) + 0.5f;
+            const f32 w0 = edge(b->pos.x, b->pos.y, c->pos.x, c->pos.y, px, py);
+            const f32 w1 = edge(c->pos.x, c->pos.y, a->pos.x, a->pos.y, px, py);
+            const f32 w2 = edge(a->pos.x, a->pos.y, b->pos.x, b->pos.y, px, py);
+            if (w0 + b0 < 0.0f || w1 + b1 < 0.0f || w2 + b2 < 0.0f) continue;
+            const f32 l0 = w0 * inv, l1 = w1 * inv, l2 = w2 * inv;
+            Rgba s = flat ? ca : Rgba{ca.r * l0 + cb.r * l1 + cc.r * l2, ca.g * l0 + cb.g * l1 + cc.g * l2,
+                                      ca.b * l0 + cb.b * l1 + cc.b * l2, ca.a * l0 + cb.a * l1 + cc.a * l2};
+            if (tex) {
+                const Rgba t = uv_const ? tconst
+                    : sample_tex(nearest_, tex->rgba.data(), tex->w, tex->h, a->uv.x * l0 + b->uv.x * l1 + c->uv.x * l2,
+                               a->uv.y * l0 + b->uv.y * l1 + c->uv.y * l2);
+                s = {s.r * t.r, s.g * t.g, s.b * t.b, s.a * t.a};
+            }
+            if (s.a <= 0.0f) continue;
+            u8* d = row + static_cast<usize>(x) * 4;
+            const f32 ia = 1.0f - s.a;
+            d[0] = static_cast<u8>(std::clamp(s.r * s.a * 255.0f + d[0] * ia + 0.5f, 0.0f, 255.0f));
+            d[1] = static_cast<u8>(std::clamp(s.g * s.a * 255.0f + d[1] * ia + 0.5f, 0.0f, 255.0f));
+            d[2] = static_cast<u8>(std::clamp(s.b * s.a * 255.0f + d[2] * ia + 0.5f, 0.0f, 255.0f));
+            d[3] = static_cast<u8>(std::clamp(s.a * 255.0f + d[3] * ia + 0.5f, 0.0f, 255.0f));
+        }
+    }
+}
+
+void VgRendererSoftware::render_draw_data(const VgDrawData& dd) {
+    if (framebuffer_.empty()) return;
+    const VgVec2 scale = dd.framebuffer_scale;
+    const VgVec2 off = dd.display_pos;
+    for (const VgDrawList* list : dd.draw_lists) {
+        const auto vtx = list->vertices();
+        const auto idx = list->indices();
+        nearest_ = false;   // every list starts linear
+        for (const VgDrawCmd& cmd : list->commands()) {
+            if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                nearest_ = filter == VgSamplerFilter::Nearest;
+                continue;
+            }
+            if (VgDrawList::is_blur_command(cmd)) {
+                if (const VgBlurRequest* req = list->blur_request(cmd); req && blur_enabled_) apply_blur(*req, off, scale);
+                continue;
+            }
+            if (cmd.callback) { cmd.callback(cmd, cmd.user_data); continue; }
+            if (cmd.elem_count == 0) continue;
+            const i32 cx0 = std::max(0, static_cast<i32>((cmd.clip_rect.min.x - off.x) * scale.x));
+            const i32 cy0 = std::max(0, static_cast<i32>((cmd.clip_rect.min.y - off.y) * scale.y));
+            const i32 cx1 = std::min(static_cast<i32>(width_), static_cast<i32>(std::ceil((cmd.clip_rect.max.x - off.x) * scale.x)));
+            const i32 cy1 = std::min(static_cast<i32>(height_), static_cast<i32>(std::ceil((cmd.clip_rect.max.y - off.y) * scale.y)));
+            if (cx0 >= cx1 || cy0 >= cy1) continue;
+            const auto it = textures_.find(static_cast<u64>(cmd.texture_id));
+            const Texture* tex = it != textures_.end() ? &it->second : nullptr;
+            const usize end = std::min<usize>(static_cast<usize>(cmd.idx_offset) + cmd.elem_count, idx.size());
+            for (usize i = cmd.idx_offset; i + 2 < end; i += 3) {
+                const usize i0 = idx[i] + cmd.vtx_offset, i1 = idx[i + 1] + cmd.vtx_offset, i2 = idx[i + 2] + cmd.vtx_offset;
+                if (i0 >= vtx.size() || i1 >= vtx.size() || i2 >= vtx.size()) continue;   // defensive
+                VgDrawVert a = vtx[i0], b = vtx[i1], c = vtx[i2];
+                for (VgDrawVert* v : {&a, &b, &c}) v->pos = {(v->pos.x - off.x) * scale.x, (v->pos.y - off.y) * scale.y};
+                draw_triangle(a, b, c, tex, cx0, cy0, cx1, cy1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backdrop blur — the same pipeline as the GPU backends (vg_blur.h): copy the
+// region behind the panel, box-downsample by a power of two, separable
+// Gaussian, then composite back through the rounded-rect mask with bilinear
+// upsampling and saturation.
+// ---------------------------------------------------------------------------
+void VgRendererSoftware::apply_blur(const VgBlurRequest& req, VgVec2 display_pos, VgVec2 scale) {
+    blur::Pass pass;
+    if (!blur::make_pass(req, display_pos, scale, static_cast<i32>(width_), static_cast<i32>(height_), &pass)) return;
+    if (pass.sigma < 0.3f && pass.saturation == 1.0f) return;     // nothing visible to do
+    blur::Region reg;
+    if (!blur::region_for(pass.x0, pass.y0, pass.x1, pass.y1, blur::margin(pass.sigma), static_cast<i32>(width_),
+                          static_cast<i32>(height_), &reg)) return;
+    const i32 f = blur::downsample(pass.sigma);
+    const i32 rw = reg.x1 - reg.x0, rh = reg.y1 - reg.y0;
+    const i32 sw = std::max(1, (rw + f - 1) / f), sh = std::max(1, (rh + f - 1) / f);
+    const usize n = static_cast<usize>(sw) * static_cast<usize>(sh) * 4;
+    blur_a_.assign(n, 0.0f);
+    blur_b_.assign(n, 0.0f);
+
+    // 1. Copy + box-downsample (straight RGBA, 0..1).
+    for (i32 y = 0; y < sh; ++y)
+        for (i32 x = 0; x < sw; ++x) {
+            f32 acc[4] = {0, 0, 0, 0};
+            i32 cnt = 0;
+            for (i32 dy = 0; dy < f; ++dy) {
+                const i32 py = reg.y0 + y * f + dy;
+                if (py >= reg.y1) break;
+                for (i32 dx = 0; dx < f; ++dx) {
+                    const i32 px = reg.x0 + x * f + dx;
+                    if (px >= reg.x1) break;
+                    const u8* s = &framebuffer_[(static_cast<usize>(py) * width_ + static_cast<usize>(px)) * 4];
+                    for (int c = 0; c < 4; ++c) acc[c] += s[c];
+                    ++cnt;
+                }
+            }
+            f32* d = &blur_a_[(static_cast<usize>(y) * static_cast<usize>(sw) + static_cast<usize>(x)) * 4];
+            for (int c = 0; c < 4; ++c) d[c] = acc[c] / (255.0f * static_cast<f32>(std::max(cnt, 1)));
+        }
+
+    // 2. Separable Gaussian at sigma / f (clamp-to-edge).
+    const f32 s = pass.sigma / static_cast<f32>(f);
+    if (s >= 0.3f) {
+        const i32 reach = std::min(static_cast<i32>(std::ceil(s * 3.0f)), 63);
+        f32 w[64];
+        f32 sum = 0.0f;
+        for (i32 i = 0; i <= reach; ++i) {
+            w[i] = std::exp(-0.5f * static_cast<f32>(i * i) / (s * s));
+            sum += i == 0 ? w[i] : 2.0f * w[i];
+        }
+        for (i32 i = 0; i <= reach; ++i) w[i] /= sum;
+        auto pass1d = [&](const std::vector<f32>& src, std::vector<f32>& dst, bool horizontal) {
+            for (i32 y = 0; y < sh; ++y)
+                for (i32 x = 0; x < sw; ++x) {
+                    f32 acc[4] = {0, 0, 0, 0};
+                    for (i32 k = -reach; k <= reach; ++k) {
+                        const i32 sx = horizontal ? std::clamp(x + k, 0, sw - 1) : x;
+                        const i32 sy = horizontal ? y : std::clamp(y + k, 0, sh - 1);
+                        const f32* p = &src[(static_cast<usize>(sy) * static_cast<usize>(sw) + static_cast<usize>(sx)) * 4];
+                        const f32 wk = w[k < 0 ? -k : k];
+                        for (int c = 0; c < 4; ++c) acc[c] += p[c] * wk;
+                    }
+                    f32* d = &dst[(static_cast<usize>(y) * static_cast<usize>(sw) + static_cast<usize>(x)) * 4];
+                    for (int c = 0; c < 4; ++c) d[c] = acc[c];
+                }
+        };
+        pass1d(blur_a_, blur_b_, true);
+        pass1d(blur_b_, blur_a_, false);
+    }
+
+    // 3. Composite inside the rounded rect (1 px anti-aliased edge), clipped.
+    const i32 x0 = std::max({reg.x0, static_cast<i32>(std::floor(std::max(pass.x0, pass.cx0)))});
+    const i32 y0 = std::max({reg.y0, static_cast<i32>(std::floor(std::max(pass.y0, pass.cy0)))});
+    const i32 x1 = std::min({reg.x1, static_cast<i32>(std::ceil(std::min(pass.x1, pass.cx1)))});
+    const i32 y1 = std::min({reg.y1, static_cast<i32>(std::ceil(std::min(pass.y1, pass.cy1)))});
+    auto sample = [&](f32 u, f32 v, int c) {   // bilinear in the small buffer
+        u = std::clamp(u, 0.0f, static_cast<f32>(sw - 1));
+        v = std::clamp(v, 0.0f, static_cast<f32>(sh - 1));
+        const i32 ix = static_cast<i32>(u), iy = static_cast<i32>(v);
+        const i32 jx = std::min(ix + 1, sw - 1), jy = std::min(iy + 1, sh - 1);
+        const f32 fx = u - static_cast<f32>(ix), fy = v - static_cast<f32>(iy);
+        auto at = [&](i32 xx, i32 yy) { return blur_a_[(static_cast<usize>(yy) * static_cast<usize>(sw) + static_cast<usize>(xx)) * 4 + static_cast<usize>(c)]; };
+        return (at(ix, iy) * (1 - fx) + at(jx, iy) * fx) * (1 - fy) + (at(ix, jy) * (1 - fx) + at(jx, jy) * fx) * fy;
+    };
+    for (i32 y = y0; y < y1; ++y)
+        for (i32 x = x0; x < x1; ++x) {
+            const f32 fx = static_cast<f32>(x) + 0.5f, fy = static_cast<f32>(y) + 0.5f;
+            if (fx < pass.cx0 || fx >= pass.cx1 || fy < pass.cy0 || fy >= pass.cy1) continue;
+            const f32 cov = std::clamp(0.5f - blur::rounded_rect_sdf(fx, fy, pass.x0, pass.y0, pass.x1, pass.y1, pass.rounding), 0.0f, 1.0f);
+            if (cov <= 0.0f) continue;
+            const f32 u = (fx - static_cast<f32>(reg.x0)) / static_cast<f32>(f) - 0.5f;
+            const f32 v = (fy - static_cast<f32>(reg.y0)) / static_cast<f32>(f) - 0.5f;
+            f32 rgb[3] = {sample(u, v, 0), sample(u, v, 1), sample(u, v, 2)};
+            const f32 a = sample(u, v, 3);
+            const f32 lum = rgb[0] * 0.2126f + rgb[1] * 0.7152f + rgb[2] * 0.0722f;
+            for (f32& ch : rgb) ch = std::clamp(lum + (ch - lum) * pass.saturation, 0.0f, 1.0f);
+            u8* d = &framebuffer_[(static_cast<usize>(y) * width_ + static_cast<usize>(x)) * 4];
+            for (int c = 0; c < 3; ++c)
+                d[c] = static_cast<u8>(std::clamp(static_cast<f32>(d[c]) * (1.0f - cov) + rgb[c] * 255.0f * cov + 0.5f, 0.0f, 255.0f));
+            d[3] = static_cast<u8>(std::clamp(static_cast<f32>(d[3]) * (1.0f - cov) + a * 255.0f * cov + 0.5f, 0.0f, 255.0f));
+        }
+    ++blurs_;
+}
+
+// ---------------------------------------------------------------------------
+// PNG encoding (DEFLATE: LZ77 with hash chains + fixed Huffman codes)
+// ---------------------------------------------------------------------------
+namespace {
+struct BitWriter {
+    std::vector<u8>& out;
+    u32 bits = 0, n = 0;
+    void put(u32 v, u32 count) { bits |= v << n; n += count; while (n >= 8) { out.push_back(static_cast<u8>(bits)); bits >>= 8; n -= 8; } }
+    void put_rev(u32 code, u32 count) { u32 r = 0; for (u32 i = 0; i < count; ++i) r |= ((code >> i) & 1u) << (count - 1 - i); put(r, count); }
+    void flush() { if (n > 0) { out.push_back(static_cast<u8>(bits)); bits = 0; n = 0; } }
+};
+
+void put_literal(BitWriter& bw, u32 lit) {
+    if (lit < 144) bw.put_rev(0x30 + lit, 8);
+    else if (lit < 256) bw.put_rev(0x190 + lit - 144, 9);
+    else if (lit < 280) bw.put_rev(lit - 256, 7);
+    else bw.put_rev(0xC0 + lit - 280, 8);
+}
+
+constexpr u16 k_len_base[] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+constexpr u8  k_len_extra[] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+constexpr u16 k_dist_base[] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+constexpr u8  k_dist_extra[] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+
+void put_match(BitWriter& bw, u32 len, u32 dist) {
+    u32 li = 28;
+    while (li > 0 && k_len_base[li] > len) --li;
+    put_literal(bw, 257 + li);
+    if (k_len_extra[li]) bw.put(len - k_len_base[li], k_len_extra[li]);
+    u32 di = 29;
+    while (di > 0 && k_dist_base[di] > dist) --di;
+    bw.put_rev(di, 5);
+    if (k_dist_extra[di]) bw.put(dist - k_dist_base[di], k_dist_extra[di]);
+}
+
+std::vector<u8> zlib_compress(const std::vector<u8>& in) {
+    std::vector<u8> out;
+    out.reserve(in.size() / 4 + 64);
+    out.push_back(0x78); out.push_back(0x01);
+    BitWriter bw{out};
+    bw.put(1, 1);      // BFINAL
+    bw.put(1, 2);      // BTYPE = fixed Huffman
+    constexpr u32 k_hash = 1u << 15, k_window = 32768, k_chain = 16;
+    std::vector<i32> head(k_hash, -1), prev(in.size(), -1);
+    auto hash3 = [&](usize i) { return ((static_cast<u32>(in[i]) << 10) ^ (static_cast<u32>(in[i + 1]) << 5) ^ in[i + 2]) & (k_hash - 1); };
+    usize i = 0;
+    while (i < in.size()) {
+        u32 best_len = 0, best_dist = 0;
+        if (i + 3 <= in.size()) {
+            const u32 h = hash3(i);
+            i32 cand = head[h];
+            for (u32 chain = 0; cand >= 0 && chain < k_chain; ++chain) {
+                const usize c = static_cast<usize>(cand);
+                if (i - c > k_window) break;
+                u32 len = 0;
+                const usize max_len = std::min<usize>(258, in.size() - i);
+                while (len < max_len && in[c + len] == in[i + len]) ++len;
+                if (len > best_len) { best_len = len; best_dist = static_cast<u32>(i - c); if (len == 258) break; }
+                cand = prev[c];
+            }
+            prev[i] = head[h];
+            head[h] = static_cast<i32>(i);
+        }
+        if (best_len >= 3) {
+            put_match(bw, best_len, best_dist);
+            for (usize k = 1; k < best_len && i + k + 3 <= in.size(); ++k) {
+                const u32 h = hash3(i + k);
+                prev[i + k] = head[h];
+                head[h] = static_cast<i32>(i + k);
+            }
+            i += best_len;
+        } else {
+            put_literal(bw, in[i]);
+            ++i;
+        }
+    }
+    put_literal(bw, 256);  // end of block
+    bw.flush();
+    u32 a = 1, b = 0;
+    for (u8 v : in) { a = (a + v) % 65521; b = (b + a) % 65521; }
+    const u32 adler = (b << 16) | a;
+    for (i32 s = 24; s >= 0; s -= 8) out.push_back(static_cast<u8>(adler >> s));
+    return out;
+}
+
+constexpr std::array<u32, 256> make_crc_table() {
+    std::array<u32, 256> t{};
+    for (u32 k = 0; k < 256; ++k) { u32 c = k; for (i32 j = 0; j < 8; ++j) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; t[k] = c; }
+    return t;
+}
+constexpr std::array<u32, 256> k_crc_table = make_crc_table();   // no lazy init: thread safe
+
+u32 crc32(const u8* data, usize n, u32 crc = 0) {
+    crc = ~crc;
+    for (usize k = 0; k < n; ++k) crc = k_crc_table[(crc ^ data[k]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+void put_chunk(std::vector<u8>& png, const char type[4], const std::vector<u8>& data) {
+    const u32 len = static_cast<u32>(data.size());
+    for (i32 s = 24; s >= 0; s -= 8) png.push_back(static_cast<u8>(len >> s));
+    const usize start = png.size();
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), data.begin(), data.end());
+    const u32 c = crc32(png.data() + start, png.size() - start);
+    for (i32 s = 24; s >= 0; s -= 8) png.push_back(static_cast<u8>(c >> s));
+}
+
+std::vector<u8> encode_png_rgba(const u8* rgba, u32 width, u32 height) {
+    if (!rgba || width == 0 || height == 0) return {};
+    std::vector<u8> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<u8> ihdr(13);
+    for (i32 s = 0; s < 4; ++s) { ihdr[static_cast<usize>(s)] = static_cast<u8>(width >> (24 - 8 * s)); ihdr[static_cast<usize>(4 + s)] = static_cast<u8>(height >> (24 - 8 * s)); }
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;   // 8-bit RGBA
+    put_chunk(png, "IHDR", ihdr);
+    // Filter: "Up" for every row but the first (great for flat UI imagery).
+    const usize stride = static_cast<usize>(width) * 4;
+    std::vector<u8> raw;
+    raw.reserve((stride + 1) * height);
+    for (u32 y = 0; y < height; ++y) {
+        const u8* row = rgba + y * stride;
+        if (y == 0) { raw.push_back(0); raw.insert(raw.end(), row, row + stride); continue; }
+        raw.push_back(2);
+        const u8* up = row - stride;
+        for (usize x = 0; x < stride; ++x) raw.push_back(static_cast<u8>(row[x] - up[x]));
+    }
+    put_chunk(png, "IDAT", zlib_compress(raw));
+    put_chunk(png, "IEND", {});
+    return png;
+}
+
+// ---- zlib inflate (stored / fixed / dynamic), hardened for untrusted input ----
+namespace inflate_detail {
+
+constexpr u16 k_len_base[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr u8  k_len_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+constexpr u16 k_dist_base[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+constexpr u8  k_dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+struct Reader {
+    const u8* p; usize size; usize pos = 0; u32 acc = 0; i32 n = 0; bool err = false;
+    u32 bit() {
+        if (n == 0) { if (pos >= size) { err = true; return 0; } acc = p[pos++]; n = 8; }
+        const u32 b = acc & 1u; acc >>= 1; --n; return b;
+    }
+    u32 bits(i32 count) { u32 v = 0; for (i32 i = 0; i < count; ++i) v |= bit() << i; return v; }
+    void align() { acc = 0; n = 0; }
+};
+
+struct Huffman { u16 count[16] = {}; u16 symbol[320] = {}; };
+
+/// False for an over-subscribed code (a hostile stream could otherwise index past symbol[]).
+bool build(Huffman& h, const u8* lengths, i32 n) {
+    h = Huffman{};
+    for (i32 i = 0; i < n; ++i) { if (lengths[i] > 15) return false; h.count[lengths[i]]++; }
+    h.count[0] = 0;
+    i32 left = 1;
+    for (i32 len = 1; len < 16; ++len) { left <<= 1; left -= h.count[len]; if (left < 0) return false; }
+    u16 offs[16] = {};
+    for (i32 i = 1; i < 15; ++i) offs[i + 1] = static_cast<u16>(offs[i] + h.count[i]);
+    for (i32 i = 0; i < n; ++i) if (lengths[i]) h.symbol[offs[lengths[i]]++] = static_cast<u16>(i);
+    return true;
+}
+
+i32 decode(Reader& r, const Huffman& h) {
+    i32 code = 0, first = 0, index = 0;
+    for (i32 len = 1; len < 16; ++len) {
+        code |= static_cast<i32>(r.bit());
+        const i32 count = h.count[len];
+        if (code - count < first) return h.symbol[index + (code - first)];
+        index += count; first += count; first <<= 1; code <<= 1;
+        if (r.err) return -1;
+    }
+    return -1;
+}
+
+bool block(Reader& r, std::vector<u8>& out, usize limit, const Huffman& lit, const Huffman& dist) {
+    for (;;) {
+        i32 sym = decode(r, lit);
+        if (sym < 0 || r.err) return false;
+        if (sym < 256) { if (out.size() >= limit) return false; out.push_back(static_cast<u8>(sym)); continue; }
+        if (sym == 256) return true;
+        sym -= 257;
+        if (sym >= 29) return false;
+        const usize len = k_len_base[sym] + r.bits(k_len_extra[sym]);
+        const i32 ds = decode(r, dist);
+        if (ds < 0 || ds >= 30) return false;
+        const usize d = k_dist_base[ds] + r.bits(k_dist_extra[ds]);
+        if (d > out.size() || out.size() + len > limit) return false;
+        const usize from = out.size() - d;
+        for (usize k = 0; k < len; ++k) { const u8 byte = out[from + k]; out.push_back(byte); }
+    }
+}
+
+/// Inflates a zlib stream, producing at most `limit` bytes.
+bool zlib_inflate(const u8* data, usize size, usize limit, std::vector<u8>& out) {
+    if (size < 2 || (data[0] & 0x0F) != 8 || ((static_cast<u32>(data[0]) << 8) | data[1]) % 31 != 0 || (data[1] & 0x20)) return false;
+    Reader r{data + 2, size - 2};
+    u32 final_block = 0;
+    do {
+        final_block = r.bit();
+        const u32 type = r.bits(2);
+        if (type == 0) {
+            r.align();
+            if (r.pos + 4 > r.size) return false;
+            const usize len = r.p[r.pos] | (static_cast<usize>(r.p[r.pos + 1]) << 8);
+            const usize nlen = r.p[r.pos + 2] | (static_cast<usize>(r.p[r.pos + 3]) << 8);
+            if ((len ^ 0xFFFF) != nlen) return false;
+            r.pos += 4;
+            if (r.pos + len > r.size || out.size() + len > limit) return false;
+            out.insert(out.end(), r.p + r.pos, r.p + r.pos + len);
+            r.pos += len;
+        } else if (type == 1) {
+            Huffman fl, fd;
+            u8 l[288];
+            for (i32 k = 0; k < 144; ++k) l[k] = 8;
+            for (i32 k = 144; k < 256; ++k) l[k] = 9;
+            for (i32 k = 256; k < 280; ++k) l[k] = 7;
+            for (i32 k = 280; k < 288; ++k) l[k] = 8;
+            u8 d[30];
+            for (i32 k = 0; k < 30; ++k) d[k] = 5;
+            if (!build(fl, l, 288) || !build(fd, d, 30) || !block(r, out, limit, fl, fd)) return false;
+        } else if (type == 2) {
+            const i32 hlit = static_cast<i32>(r.bits(5)) + 257, hdist = static_cast<i32>(r.bits(5)) + 1;
+            const i32 hclen = static_cast<i32>(r.bits(4)) + 4;
+            if (hlit > 286 || hdist > 30) return false;
+            static constexpr u8 order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+            u8 cl[19] = {};
+            for (i32 k = 0; k < hclen; ++k) cl[order[k]] = static_cast<u8>(r.bits(3));
+            Huffman ch;
+            if (!build(ch, cl, 19)) return false;
+            u8 lens[320] = {};
+            i32 idx = 0;
+            while (idx < hlit + hdist) {
+                const i32 sym = decode(r, ch);
+                if (sym < 0 || r.err) return false;
+                if (sym < 16) { lens[idx++] = static_cast<u8>(sym); continue; }
+                i32 rep = 0;
+                u8 val = 0;
+                if (sym == 16) { if (idx == 0) return false; val = lens[idx - 1]; rep = 3 + static_cast<i32>(r.bits(2)); }
+                else if (sym == 17) rep = 3 + static_cast<i32>(r.bits(3));
+                else rep = 11 + static_cast<i32>(r.bits(7));
+                if (idx + rep > hlit + hdist) return false;
+                while (rep-- > 0) lens[idx++] = val;
+            }
+            Huffman lh, dh;
+            if (!build(lh, lens, hlit) || !build(dh, lens + hlit, hdist) || !block(r, out, limit, lh, dh)) return false;
+        } else {
+            return false;
+        }
+        if (r.err) return false;
+    } while (!final_block);
+    return true;
+}
+
+u8 paeth(i32 a, i32 b, i32 c) noexcept {
+    const i32 p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+    return static_cast<u8>(pa <= pb && pa <= pc ? a : (pb <= pc ? b : c));
+}
+
+u32 be32(const u8* p) noexcept {
+    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) | (static_cast<u32>(p[2]) << 8) | p[3];
+}
+
+} // namespace inflate_detail
+
+} // namespace
+
+std::vector<u8> VgRendererSoftware::encode_png() const { return encode_png_rgba(framebuffer_.data(), width_, height_); }
+
+VgImage VgRendererSoftware::to_image() const {
+    VgImage img;
+    img.width = width_;
+    img.height = height_;
+    img.rgba = framebuffer_;
+    return img;
+}
+
+// ---------------------------------------------------------------------------
+// VgImage helpers (1.x misc/vangui_raster)
+// ---------------------------------------------------------------------------
+VgColor VgImage::at(u32 x, u32 y) const noexcept {
+    if (x >= width || y >= height || rgba.size() < static_cast<usize>(width) * height * 4) return VgColor(0, 0, 0, 0);
+    const usize i = (static_cast<usize>(y) * width + x) * 4;
+    return VgColor(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+}
+
+std::vector<u8> encode_png(const VgImage& img) {
+    if (img.empty() || img.rgba.size() < static_cast<usize>(img.width) * img.height * 4) return {};
+    return encode_png_rgba(img.rgba.data(), img.width, img.height);
+}
+
+bool write_png(const char* path, const VgImage& img) {
+    const std::vector<u8> png = encode_png(img);
+    if (!path || png.empty()) return false;
+    std::FILE* f = file_open(path, "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+    return std::fclose(f) == 0 && ok;
+}
+
+bool decode_png(std::span<const u8> data, VgImage* out) {
+    using namespace inflate_detail;
+    static constexpr u8 sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!out || data.size() < 8 || std::memcmp(data.data(), sig, 8) != 0) return false;
+    const u8* d = data.data();
+    const usize size = data.size();
+    usize pos = 8;
+    u32 w = 0, h = 0, depth = 0, ctype = 0, interlace = 0;
+    bool have_header = false;
+    std::vector<u8> idat;
+    u8 palette[256][4] = {};
+    usize palette_size = 0;
+    while (pos + 12 <= size) {
+        const u32 len = be32(d + pos);
+        const u8* type = d + pos + 4;
+        const u8* body = d + pos + 8;
+        if (len > size - pos - 12) return false;
+        if (std::memcmp(type, "IHDR", 4) == 0) {
+            if (len < 13) return false;
+            w = be32(body); h = be32(body + 4);
+            depth = body[8]; ctype = body[9]; interlace = body[12];
+            have_header = true;
+        } else if (std::memcmp(type, "PLTE", 4) == 0) {
+            palette_size = std::min<usize>(len / 3, 256);
+            for (usize i = 0; i < palette_size; ++i) {
+                palette[i][0] = body[i * 3]; palette[i][1] = body[i * 3 + 1]; palette[i][2] = body[i * 3 + 2]; palette[i][3] = 255;
+            }
+        } else if (std::memcmp(type, "tRNS", 4) == 0 && ctype == 3) {
+            for (usize i = 0; i < std::min<usize>(len, 256); ++i) palette[i][3] = body[i];
+        } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            if (idat.size() + len > (usize{1} << 30)) return false;
+            idat.insert(idat.end(), body, body + len);
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += 12 + static_cast<usize>(len);
+    }
+    if (!have_header || w == 0 || h == 0 || w > 16384 || h > 16384 || depth != 8 || interlace != 0) return false;
+    const u32 channels = ctype == 6 ? 4u : ctype == 2 ? 3u : ctype == 4 ? 2u : ctype == 0 ? 1u : ctype == 3 ? 1u : 0u;
+    if (!channels || (ctype == 3 && palette_size == 0)) return false;
+    const usize stride = static_cast<usize>(w) * channels;
+    const usize expected = (stride + 1) * h;
+    std::vector<u8> raw;
+    raw.reserve(expected);
+    if (!zlib_inflate(idat.data(), idat.size(), expected, raw) || raw.size() < expected) return false;
+    VgImage img;
+    img.width = w;
+    img.height = h;
+    img.rgba.resize(static_cast<usize>(w) * h * 4);
+    std::vector<u8> prior(stride, 0), cur(stride, 0);
+    for (u32 y = 0; y < h; ++y) {
+        const u8* src = raw.data() + y * (stride + 1);
+        const u8 ft = src[0];
+        if (ft > 4) return false;
+        for (usize i = 0; i < stride; ++i) {
+            const i32 a = i >= channels ? cur[i - channels] : 0, b = prior[i], c = i >= channels ? prior[i - channels] : 0;
+            i32 pred = 0;
+            if (ft == 1) pred = a; else if (ft == 2) pred = b; else if (ft == 3) pred = (a + b) >> 1; else if (ft == 4) pred = paeth(a, b, c);
+            cur[i] = static_cast<u8>(src[1 + i] + pred);
+        }
+        u8* dst = img.rgba.data() + static_cast<usize>(y) * w * 4;
+        for (u32 x = 0; x < w; ++x, dst += 4) {
+            const u8* p = cur.data() + static_cast<usize>(x) * channels;
+            if (ctype == 3) {
+                const u8* e = palette[p[0] < palette_size ? p[0] : 0];
+                dst[0] = e[0]; dst[1] = e[1]; dst[2] = e[2]; dst[3] = e[3];
+            } else if (channels >= 3) {
+                dst[0] = p[0]; dst[1] = p[1]; dst[2] = p[2]; dst[3] = channels == 4 ? p[3] : u8{255};
+            } else {
+                dst[0] = dst[1] = dst[2] = p[0]; dst[3] = channels == 2 ? p[1] : u8{255};
+            }
+        }
+        prior.swap(cur);
+    }
+    *out = std::move(img);
+    return true;
+}
+
+bool read_png(const char* path, VgImage* out) {
+    if (!path || !out) return false;
+    std::FILE* f = file_open(path, "rb");
+    if (!f) return false;
+    std::vector<u8> buf;
+    u8 chunk[65536];
+    usize n = 0;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (buf.size() + n > (usize{1} << 30)) { std::fclose(f); return false; }
+        buf.insert(buf.end(), chunk, chunk + n);
+    }
+    std::fclose(f);
+    return decode_png(buf, out);
+}
+
+VgImage crop_image(const VgImage& src, i32 x, i32 y, i32 w, i32 h) {
+    VgImage out;
+    if (src.empty() || src.rgba.size() < static_cast<usize>(src.width) * src.height * 4) return out;
+    const i64 x0 = std::clamp<i64>(x, 0, src.width), y0 = std::clamp<i64>(y, 0, src.height);
+    const i64 x1 = std::clamp<i64>(static_cast<i64>(x) + std::max(w, 0), 0, src.width);
+    const i64 y1 = std::clamp<i64>(static_cast<i64>(y) + std::max(h, 0), 0, src.height);
+    if (x1 <= x0 || y1 <= y0) return out;
+    out.width = static_cast<u32>(x1 - x0);
+    out.height = static_cast<u32>(y1 - y0);
+    out.rgba.resize(static_cast<usize>(out.width) * out.height * 4);
+    for (u32 row = 0; row < out.height; ++row)
+        std::memcpy(out.rgba.data() + static_cast<usize>(row) * out.width * 4,
+                    src.rgba.data() + ((static_cast<usize>(y0) + row) * src.width + static_cast<usize>(x0)) * 4,
+                    static_cast<usize>(out.width) * 4);
+    return out;
+}
+
+f32 compare_images(const VgImage& a, const VgImage& b, i32 tolerance, i32* out_max_diff) {
+    const usize n = static_cast<usize>(a.width) * a.height * 4;
+    if (a.width != b.width || a.height != b.height || a.empty() || a.rgba.size() < n || b.rgba.size() < n) {
+        if (out_max_diff) *out_max_diff = 255;
+        return 1.0f;
+    }
+    usize bad = 0;
+    i32 maxd = 0;
+    for (usize i = 0; i < n; i += 4) {
+        i32 d = 0;
+        for (usize c = 0; c < 4; ++c) d = std::max(d, std::abs(static_cast<i32>(a.rgba[i + c]) - static_cast<i32>(b.rgba[i + c])));
+        maxd = std::max(maxd, d);
+        if (d > tolerance) ++bad;
+    }
+    if (out_max_diff) *out_max_diff = maxd;
+    return static_cast<f32>(bad) / static_cast<f32>(n / 4);
+}
+
+bool VgRendererSoftware::write_png(const char* path) const {
+    if (!path || framebuffer_.empty()) return false;
+    const std::vector<u8> png = encode_png();
+    std::FILE* f = file_open(path, "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+    return std::fclose(f) == 0 && ok;
+}
+
+} // namespace vg

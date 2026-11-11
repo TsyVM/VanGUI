@@ -1,0 +1,442 @@
+// =============================================================================
+// VanGUI 2.0 — Metal Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_metal. Satisfies VgRendererConcept for
+// macOS / iOS. Objective-C++: build it with ARC (-fobjc-arc), which is what
+// CMake's VG_BACKEND_METAL does.
+//
+// The application owns the device and the render pass. Each frame:
+//
+//     renderer.render_encoder = encoder;     // from renderCommandEncoderWithDescriptor:
+//     renderer.framebuffer_width  = drawable texture width;
+//     renderer.framebuffer_height = drawable texture height;
+//     renderer.new_frame();
+//     renderer.render_draw_data(*vg::get_draw_data());
+//
+// Set pixel_format (and depth_pixel_format / stencil_pixel_format /
+// sample_count when the pass has those attachments) before init(): Metal
+// requires the pipeline to match the pass.
+//
+// Behaviour: draw callbacks run and the state is re-applied after each one;
+// add_sampler_filter() switches between a linear and a nearest sampler;
+// backdrop blur commands show their tint (or run set_blur_handler()); scissors
+// are clamped to the attachment (Metal aborts on a scissor outside it);
+// unknown texture ids are skipped; texture slots are reused.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+
+#if defined(__APPLE__) && defined(VG_HAS_METAL)
+
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <TargetConditionals.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace vg {
+
+// ---------------------------------------------------------------------------
+// Metal Shader Library (MSL)
+// ---------------------------------------------------------------------------
+
+static const char* g_metal_shader_source = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+    float4x4 projectionMatrix;
+};
+
+struct VertexIn {
+    float2 position  [[attribute(0)]];
+    float2 texcoord  [[attribute(1)]];
+    uchar4 color     [[attribute(2)]];
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 texcoord;
+    float4 color;
+};
+
+vertex VertexOut vertex_main(VertexIn in [[stage_in]],
+                              constant Uniforms& uniforms [[buffer(1)]]) {
+    VertexOut out;
+    out.position = uniforms.projectionMatrix * float4(in.position, 0.0, 1.0);
+    out.texcoord = in.texcoord;
+    out.color    = float4(in.color) / float4(255.0);
+    return out;
+}
+
+fragment float4 fragment_main(VertexOut in [[stage_in]],
+                               texture2d<float> tex [[texture(0)]],
+                               sampler samp [[sampler(0)]]) {
+    return in.color * tex.sample(samp, in.texcoord);
+}
+)";
+
+// ---------------------------------------------------------------------------
+// Frame resources
+// ---------------------------------------------------------------------------
+
+struct VgMetalFrameResources {
+    id<MTLBuffer> vtx_buffer = nil;
+    id<MTLBuffer> idx_buffer = nil;
+    u64           vtx_size   = 0;       // capacity in bytes
+    u64           idx_size   = 0;
+};
+
+struct VgMetalTexture {
+    id<MTLTexture> texture = nil;
+    bool           in_use  = false;
+};
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
+class VgRendererMetal {
+public:
+    bool init();
+    void shutdown();
+    void new_frame();
+    void render_draw_data(const VgDrawData& draw_data);
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels);
+    void destroy_texture(VgTextureID tex_id);
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size() - free_slots_.size(); }
+
+    // Must be set before init()
+    id<MTLDevice>               device               = nil;
+    MTLPixelFormat              pixel_format         = MTLPixelFormatBGRA8Unorm;   // colour attachment of the pass
+    MTLPixelFormat              depth_pixel_format   = MTLPixelFormatInvalid;      // set when the pass has a depth attachment
+    MTLPixelFormat              stencil_pixel_format = MTLPixelFormatInvalid;      // set when the pass has a stencil attachment
+    u32                         sample_count         = 1;                          // MSAA sample count of the pass
+    u32                         frames_in_flight     = 2;
+    // Kept for source compatibility with earlier 2.0 builds; not used.
+    id<MTLCommandQueue>         command_queue        = nil;
+    // Set every frame
+    id<MTLRenderCommandEncoder> render_encoder       = nil;
+    /// Size of the pass's attachments in pixels; 0 = display_size * framebuffer_scale.
+    u32                         framebuffer_width    = 0;
+    u32                         framebuffer_height   = 0;
+
+    static constexpr u32 k_max_textures = 4096;
+    static constexpr u32 k_max_texture_size = 16384;
+
+private:
+    bool create_device_objects();
+    void destroy_device_objects();
+
+    id<MTLRenderPipelineState> pipeline_state_  = nil;
+    id<MTLDepthStencilState>   depth_stencil_   = nil;
+    id<MTLSamplerState>        sampler_         = nil;
+    id<MTLSamplerState>        sampler_nearest_ = nil;
+    id<MTLLibrary>             shader_library_  = nil;
+
+    std::vector<VgMetalFrameResources> frame_resources_;
+    u64 frame_index_ = 0;
+
+    std::vector<VgMetalTexture> textures_;
+    std::vector<u32>            free_slots_;
+    std::vector<VgDrawVert>     vtx_scratch_;
+    std::vector<VgDrawIdx>      idx_scratch_;
+};
+
+// ---------------------------------------------------------------------------
+// Init / Shutdown
+// ---------------------------------------------------------------------------
+
+inline bool VgRendererMetal::init() {
+    if (!device) return false;
+    if (pipeline_state_) return true;
+    frame_resources_.assign(std::max<u32>(frames_in_flight, 1u), VgMetalFrameResources{});
+    if (!create_device_objects()) { shutdown(); return false; }
+    return true;
+}
+
+inline void VgRendererMetal::shutdown() {
+    destroy_device_objects();
+    frame_resources_.clear();           // ARC releases the buffers
+    textures_.clear();
+    free_slots_.clear();
+    render_encoder = nil;
+    frame_index_ = 0;
+}
+
+inline void VgRendererMetal::new_frame() {
+    if (!pipeline_state_ && device && !frame_resources_.empty()) (void)create_device_objects();
+    ++frame_index_;
+}
+
+inline bool VgRendererMetal::create_device_objects() {
+    NSError* error = nil;
+    NSString* source = [NSString stringWithUTF8String:g_metal_shader_source];
+    MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+    options.languageVersion = MTLLanguageVersion2_0;
+
+    shader_library_ = [device newLibraryWithSource:source options:options error:&error];
+    if (!shader_library_) {
+        debug_log("metal: shader compilation failed: %s", error ? [[error localizedDescription] UTF8String] : "?");
+        return false;
+    }
+    id<MTLFunction> vert_fn = [shader_library_ newFunctionWithName:@"vertex_main"];
+    id<MTLFunction> frag_fn = [shader_library_ newFunctionWithName:@"fragment_main"];
+    if (!vert_fn || !frag_fn) return false;
+
+    // The colour is read as four unnormalised bytes and divided in the shader
+    // (UChar4 pairs with `uchar4` in MSL; a normalised format would need float4).
+    MTLVertexDescriptor* vtx_desc = [MTLVertexDescriptor vertexDescriptor];
+    vtx_desc.attributes[0].format = MTLVertexFormatFloat2;
+    vtx_desc.attributes[0].offset = offsetof(VgDrawVert, pos);
+    vtx_desc.attributes[0].bufferIndex = 0;
+    vtx_desc.attributes[1].format = MTLVertexFormatFloat2;
+    vtx_desc.attributes[1].offset = offsetof(VgDrawVert, uv);
+    vtx_desc.attributes[1].bufferIndex = 0;
+    vtx_desc.attributes[2].format = MTLVertexFormatUChar4;
+    vtx_desc.attributes[2].offset = offsetof(VgDrawVert, col);
+    vtx_desc.attributes[2].bufferIndex = 0;
+    vtx_desc.layouts[0].stride = sizeof(VgDrawVert);
+    vtx_desc.layouts[0].stepRate = 1;
+    vtx_desc.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+
+    MTLRenderPipelineDescriptor* pso_desc = [[MTLRenderPipelineDescriptor alloc] init];
+    pso_desc.vertexFunction   = vert_fn;
+    pso_desc.fragmentFunction = frag_fn;
+    pso_desc.vertexDescriptor = vtx_desc;
+    pso_desc.rasterSampleCount = std::max<u32>(sample_count, 1u);
+    pso_desc.colorAttachments[0].pixelFormat         = pixel_format;
+    pso_desc.colorAttachments[0].blendingEnabled      = YES;
+    pso_desc.colorAttachments[0].rgbBlendOperation    = MTLBlendOperationAdd;
+    pso_desc.colorAttachments[0].alphaBlendOperation  = MTLBlendOperationAdd;
+    pso_desc.colorAttachments[0].sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
+    pso_desc.colorAttachments[0].sourceAlphaBlendFactor      = MTLBlendFactorOne;
+    pso_desc.colorAttachments[0].destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
+    pso_desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pso_desc.depthAttachmentPixelFormat   = depth_pixel_format;
+    pso_desc.stencilAttachmentPixelFormat = stencil_pixel_format;
+
+    pipeline_state_ = [device newRenderPipelineStateWithDescriptor:pso_desc error:&error];
+    if (!pipeline_state_) {
+        debug_log("metal: pipeline creation failed: %s", error ? [[error localizedDescription] UTF8String] : "?");
+        return false;
+    }
+
+    MTLDepthStencilDescriptor* ds_desc = [[MTLDepthStencilDescriptor alloc] init];
+    ds_desc.depthCompareFunction = MTLCompareFunctionAlways;
+    ds_desc.depthWriteEnabled    = NO;
+    depth_stencil_ = [device newDepthStencilStateWithDescriptor:ds_desc];
+
+    MTLSamplerDescriptor* samp_desc = [[MTLSamplerDescriptor alloc] init];
+    samp_desc.minFilter    = MTLSamplerMinMagFilterLinear;
+    samp_desc.magFilter    = MTLSamplerMinMagFilterLinear;
+    samp_desc.mipFilter    = MTLSamplerMipFilterNotMipmapped;
+    samp_desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    samp_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sampler_ = [device newSamplerStateWithDescriptor:samp_desc];
+    samp_desc.minFilter    = MTLSamplerMinMagFilterNearest;      // VgDrawList::add_sampler_filter(Nearest)
+    samp_desc.magFilter    = MTLSamplerMinMagFilterNearest;
+    sampler_nearest_ = [device newSamplerStateWithDescriptor:samp_desc];
+
+    return depth_stencil_ != nil && sampler_ != nil && sampler_nearest_ != nil;
+}
+
+inline void VgRendererMetal::destroy_device_objects() {
+    pipeline_state_  = nil;
+    depth_stencil_   = nil;
+    sampler_         = nil;
+    sampler_nearest_ = nil;
+    shader_library_  = nil;
+}
+
+// ---------------------------------------------------------------------------
+// Texture
+// ---------------------------------------------------------------------------
+
+inline VgTextureID VgRendererMetal::create_texture(u32 width, u32 height, const u8* pixels) {
+    if (!device || !pixels || width == 0 || height == 0 ||
+        width > k_max_texture_size || height > k_max_texture_size)
+        return VgTextureID::None;
+    if (free_slots_.empty() && textures_.size() >= k_max_textures) return VgTextureID::None;
+
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                       width:width height:height mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+    desc.storageMode = MTLStorageModeManaged;    // Shared textures do not exist on Intel Macs
+#else
+    desc.storageMode = MTLStorageModeShared;
+#endif
+    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
+    if (!tex) return VgTextureID::None;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels bytesPerRow:width * 4];
+
+    VgMetalTexture entry;
+    entry.texture = tex;
+    entry.in_use  = true;
+    u32 slot;
+    if (!free_slots_.empty()) {
+        slot = free_slots_.back();
+        free_slots_.pop_back();
+        textures_[slot] = entry;
+    } else {
+        slot = static_cast<u32>(textures_.size());
+        textures_.push_back(entry);
+    }
+    return static_cast<VgTextureID>(static_cast<u64>(slot) + 1u);
+}
+
+inline void VgRendererMetal::destroy_texture(VgTextureID tex_id) {
+    const u64 raw = static_cast<u64>(tex_id);
+    if (raw == 0 || raw > textures_.size()) return;
+    VgMetalTexture& tex = textures_[raw - 1];
+    if (!tex.in_use) return;
+    tex.texture = nil;          // a command buffer that already uses it keeps its own reference
+    tex.in_use  = false;
+    free_slots_.push_back(static_cast<u32>(raw - 1));
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+inline void VgRendererMetal::render_draw_data(const VgDrawData& dd) {
+    if (!render_encoder || !pipeline_state_ || frame_resources_.empty()) return;
+    const f32 fb_w_f = dd.display_size.x * dd.framebuffer_scale.x;
+    const f32 fb_h_f = dd.display_size.y * dd.framebuffer_scale.y;
+    if (!(fb_w_f >= 1.0f) || !(fb_h_f >= 1.0f) || !std::isfinite(fb_w_f) || !std::isfinite(fb_h_f)) return;
+    const u32 fb_w = framebuffer_width ? framebuffer_width : static_cast<u32>(fb_w_f);
+    const u32 fb_h = framebuffer_height ? framebuffer_height : static_cast<u32>(fb_h_f);
+
+    // One vertex and one index buffer for the whole frame; indices are rebased
+    // so every command draws with base vertex 0.
+    vtx_scratch_.clear();
+    idx_scratch_.clear();
+    VgDrawIdx base = 0;
+    for (const VgDrawList* list : dd.draw_lists) {
+        if (!list) continue;
+        const auto v = list->vertices();
+        vtx_scratch_.insert(vtx_scratch_.end(), v.begin(), v.end());
+        for (VgDrawIdx i : list->indices()) idx_scratch_.push_back(i + base);
+        base += static_cast<VgDrawIdx>(v.size());
+    }
+    if (vtx_scratch_.empty() || idx_scratch_.empty()) return;
+
+    VgMetalFrameResources& fr = frame_resources_[frame_index_ % frame_resources_.size()];
+    const u64 vtx_bytes = static_cast<u64>(vtx_scratch_.size()) * sizeof(VgDrawVert);
+    const u64 idx_bytes = static_cast<u64>(idx_scratch_.size()) * sizeof(VgDrawIdx);
+    if (!fr.vtx_buffer || fr.vtx_size < vtx_bytes) {
+        fr.vtx_size = vtx_bytes + vtx_bytes / 2 + 4096;
+        fr.vtx_buffer = [device newBufferWithLength:fr.vtx_size options:MTLResourceStorageModeShared];
+        if (!fr.vtx_buffer) { fr.vtx_size = 0; return; }
+    }
+    if (!fr.idx_buffer || fr.idx_size < idx_bytes) {
+        fr.idx_size = idx_bytes + idx_bytes / 2 + 4096;
+        fr.idx_buffer = [device newBufferWithLength:fr.idx_size options:MTLResourceStorageModeShared];
+        if (!fr.idx_buffer) { fr.idx_size = 0; return; }
+    }
+    std::memcpy([fr.vtx_buffer contents], vtx_scratch_.data(), static_cast<usize>(vtx_bytes));
+    std::memcpy([fr.idx_buffer contents], idx_scratch_.data(), static_cast<usize>(idx_bytes));
+
+    const f32 L = dd.display_pos.x;
+    const f32 R = dd.display_pos.x + dd.display_size.x;
+    const f32 T = dd.display_pos.y;
+    const f32 B = dd.display_pos.y + dd.display_size.y;
+    const f32 proj[4][4] = {
+        { 2.0f/(R-L),    0.0f,        0.0f, 0.0f },
+        { 0.0f,          2.0f/(T-B),  0.0f, 0.0f },
+        { 0.0f,          0.0f,        1.0f, 0.0f },
+        { (R+L)/(L-R),   (T+B)/(B-T), 0.0f, 1.0f },
+    };
+
+    bool nearest = false;
+    auto setup_state = [&] {
+        [render_encoder setCullMode:MTLCullModeNone];
+        [render_encoder setDepthStencilState:depth_stencil_];
+        [render_encoder setRenderPipelineState:pipeline_state_];
+        [render_encoder setVertexBuffer:fr.vtx_buffer offset:0 atIndex:0];
+        [render_encoder setVertexBytes:proj length:sizeof(proj) atIndex:1];
+        [render_encoder setFragmentSamplerState:(nearest ? sampler_nearest_ : sampler_) atIndex:0];
+        // The viewport is in pixels, not points (2x on a Retina display).
+        MTLViewport viewport = {};
+        viewport.originX = 0.0;
+        viewport.originY = 0.0;
+        viewport.width   = static_cast<double>(fb_w);
+        viewport.height  = static_cast<double>(fb_h);
+        viewport.znear   = 0.0;
+        viewport.zfar    = 1.0;
+        [render_encoder setViewport:viewport];
+    };
+    setup_state();
+
+    const VgVec2 clip_off = dd.display_pos;
+    const VgVec2 clip_scale = dd.framebuffer_scale;
+    u32 idx_base = 0;
+    id<MTLTexture> bound = nil;
+    for (const VgDrawList* list : dd.draw_lists) {
+        if (!list) continue;
+        if (nearest) { nearest = false; setup_state(); }            // every list starts linear
+        for (const VgDrawCmd& cmd : list->commands()) {
+            if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                nearest = filter == VgSamplerFilter::Nearest;
+                [render_encoder setFragmentSamplerState:(nearest ? sampler_nearest_ : sampler_) atIndex:0];
+                continue;
+            }
+            if (cmd.callback) {
+                if (VgDrawList::is_blur_command(cmd)) (void)run_blur_handler(*list, cmd);   // tint only, or set_blur_handler()
+                else cmd.callback(cmd, cmd.user_data);
+                setup_state();                                      // the callback may have changed any state
+                bound = nil;
+                continue;
+            }
+            if (cmd.elem_count == 0) continue;
+            // Metal aborts on a scissor that leaves the attachment: clamp first.
+            const f32 x0 = std::clamp((cmd.clip_rect.min.x - clip_off.x) * clip_scale.x, 0.0f, static_cast<f32>(fb_w));
+            const f32 y0 = std::clamp((cmd.clip_rect.min.y - clip_off.y) * clip_scale.y, 0.0f, static_cast<f32>(fb_h));
+            const f32 x1 = std::clamp((cmd.clip_rect.max.x - clip_off.x) * clip_scale.x, 0.0f, static_cast<f32>(fb_w));
+            const f32 y1 = std::clamp((cmd.clip_rect.max.y - clip_off.y) * clip_scale.y, 0.0f, static_cast<f32>(fb_h));
+            if (!(x1 > x0) || !(y1 > y0)) continue;
+            MTLScissorRect scissor;
+            scissor.x      = static_cast<NSUInteger>(x0);
+            scissor.y      = static_cast<NSUInteger>(y0);
+            scissor.width  = static_cast<NSUInteger>(x1) - scissor.x;
+            scissor.height = static_cast<NSUInteger>(y1) - scissor.y;
+            if (scissor.width == 0 || scissor.height == 0) continue;
+            [render_encoder setScissorRect:scissor];
+
+            const u64 tex = static_cast<u64>(cmd.texture_id);
+            if (tex == 0 || tex > textures_.size() || !textures_[tex - 1].in_use) continue;   // unknown texture: skip
+            id<MTLTexture> texture = textures_[tex - 1].texture;
+            if (texture != bound) {
+                [render_encoder setFragmentTexture:texture atIndex:0];
+                bound = texture;
+            }
+            [render_encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                            indexCount:cmd.elem_count
+                            indexType:MTLIndexTypeUInt32
+                            indexBuffer:fr.idx_buffer
+                            indexBufferOffset:static_cast<NSUInteger>(cmd.idx_offset + idx_base) * sizeof(VgDrawIdx)
+                            instanceCount:1
+                            baseVertex:static_cast<NSInteger>(cmd.vtx_offset)
+                            baseInstance:0];
+        }
+        idx_base += static_cast<u32>(list->indices().size());
+    }
+    // Leave a full-target scissor for whatever the application draws next.
+    MTLScissorRect full = {0, 0, fb_w, fb_h};
+    [render_encoder setScissorRect:full];
+}
+
+static_assert(sizeof(VgDrawIdx) == 4, "the Metal backend draws with MTLIndexTypeUInt32");
+static_assert(VgRendererConcept<VgRendererMetal>,
+              "VgRendererMetal must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // __APPLE__ && VG_HAS_METAL

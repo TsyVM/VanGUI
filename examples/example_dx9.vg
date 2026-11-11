@@ -1,0 +1,125 @@
+// =============================================================================
+// VanGUI 2.0 — Win32 + Direct3D 9 example
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// The application owns the device (as with 1.x): it creates it, calls
+// BeginScene/EndScene/Present, and handles device loss / resize with
+// invalidate_device_objects() -> Reset() -> create_device_objects().
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vg_platform_win32.vg"
+#include "vg_renderer_dx9.vg"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d9.h>
+
+namespace {
+IDirect3D9*           g_d3d = nullptr;
+IDirect3DDevice9*     g_device = nullptr;
+D3DPRESENT_PARAMETERS g_pp{};
+
+bool create_device(HWND hwnd) {
+    g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!g_d3d) return false;
+    g_pp.Windowed = TRUE;
+    g_pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    g_pp.BackBufferFormat = D3DFMT_UNKNOWN;     // the desktop format
+    g_pp.EnableAutoDepthStencil = TRUE;
+    g_pp.AutoDepthStencilFormat = D3DFMT_D16;
+    g_pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;   // vsync
+    if (FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &g_pp, &g_device))) {
+        g_d3d->Release();
+        g_d3d = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void reset_device(vg::VgRendererDX9& renderer) {
+    renderer.invalidate_device_objects();
+    if (SUCCEEDED(g_device->Reset(&g_pp))) renderer.create_device_objects();
+}
+} // namespace
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    vg::VgPlatformWin32 platform;
+    if (!platform.init()) return 1;
+    platform.set_title(L"VanGUI 2.0 — Win32 + Direct3D 9");
+    if (!create_device(platform.get_hwnd())) {
+        MessageBoxW(nullptr, L"Direct3D 9 is not available.", L"VanGUI", MB_OK | MB_ICONERROR);
+        platform.shutdown();
+        return 1;
+    }
+
+    vg::VgRendererDX9 renderer;
+    renderer.set_device(g_device);
+    (void)renderer.init();
+
+    auto ctx = vg::create_context();
+    auto& atlas = vg::get_font_atlas();
+    (void)atlas.build();
+    atlas.set_tex_id(renderer.create_texture(atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data()));
+
+    bool show_demo = true;
+    float clear[3] = {0.10f, 0.10f, 0.12f};
+    bool device_lost = false;
+
+    while (!platform.should_close()) {
+        platform.new_frame();
+        const auto events = platform.poll_events();
+        for (const vg::VgEvent& ev : events)
+            if (ev.type == vg::VgEventType::WindowResize && ev.delta.x > 0 && ev.delta.y > 0) {
+                g_pp.BackBufferWidth = static_cast<UINT>(ev.delta.x);
+                g_pp.BackBufferHeight = static_cast<UINT>(ev.delta.y);
+                reset_device(renderer);
+            }
+
+        // Device lost (lock screen, fullscreen app, driver reset): wait until it can be reset.
+        if (device_lost) {
+            const HRESULT hr = g_device->TestCooperativeLevel();
+            if (hr == D3DERR_DEVICELOST) { Sleep(10); continue; }
+            if (hr == D3DERR_DEVICENOTRESET) reset_device(renderer);
+            device_lost = false;
+        }
+
+        renderer.new_frame();
+        vg::set_display_size(platform.get_display_size());
+        vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+        vg::feed_events(events);
+        vg::new_frame();
+
+        if (show_demo) vg::show_demo_window(&show_demo);
+        if (vg::begin("Direct3D 9")) {
+            vg::text("Blur: %s", renderer.blur_supported() ? "StretchRect pyramid" : "tint only");
+            vg::text("Indices: %s", renderer.uses_32bit_indices() ? "32-bit" : "16-bit");
+            (void)vg::color_edit3("Clear", clear);
+            (void)vg::checkbox("Demo window", &show_demo);
+        }
+        vg::end();
+        vg::render();
+
+        g_device->SetRenderState(D3DRS_ZENABLE, FALSE);
+        g_device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
+                        D3DCOLOR_ARGB(255u, static_cast<unsigned>(clear[0] * 255.0f), static_cast<unsigned>(clear[1] * 255.0f),
+                                      static_cast<unsigned>(clear[2] * 255.0f)), 1.0f, 0);
+        if (SUCCEEDED(g_device->BeginScene())) {
+            renderer.render_draw_data(*vg::get_draw_data());
+            g_device->EndScene();
+        }
+        if (g_device->Present(nullptr, nullptr, nullptr, nullptr) == D3DERR_DEVICELOST) device_lost = true;
+        platform.set_cursor(vg::get_mouse_cursor());
+    }
+
+    renderer.destroy_texture(atlas.tex_id());
+    vg::destroy_context(ctx.get());
+    ctx.reset();
+    renderer.shutdown();
+    g_device->Release();
+    g_d3d->Release();
+    platform.shutdown();
+    return 0;
+}

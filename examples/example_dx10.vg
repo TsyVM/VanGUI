@@ -1,0 +1,112 @@
+// =============================================================================
+// VanGUI 2.0 — Win32 + Direct3D 10 example
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// The application owns the device and swap chain (as with 1.x).
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vg_platform_win32.vg"
+#include "vg_renderer_dx10.vg"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d10.h>
+
+namespace {
+ID3D10Device*           g_device = nullptr;
+IDXGISwapChain*         g_swap = nullptr;
+ID3D10RenderTargetView* g_rtv = nullptr;
+
+void create_rtv() {
+    ID3D10Texture2D* back = nullptr;
+    if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&back))) && back) {
+        if (FAILED(g_device->CreateRenderTargetView(back, nullptr, &g_rtv))) g_rtv = nullptr;
+        back->Release();
+    }
+}
+
+bool create_device(HWND hwnd) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 2;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    if (FAILED(D3D10CreateDeviceAndSwapChain(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &sd, &g_swap, &g_device)))
+        return false;
+    create_rtv();
+    return g_rtv != nullptr;
+}
+} // namespace
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    vg::VgPlatformWin32 platform;
+    if (!platform.init()) return 1;
+    platform.set_title(L"VanGUI 2.0 — Win32 + Direct3D 10");
+    if (!create_device(platform.get_hwnd())) {
+        MessageBoxW(nullptr, L"Direct3D 10 is not available.", L"VanGUI", MB_OK | MB_ICONERROR);
+        platform.shutdown();
+        return 1;
+    }
+
+    vg::VgRendererDX10 renderer;
+    renderer.set_device(g_device);
+    if (!renderer.init()) { platform.shutdown(); return 1; }
+
+    auto ctx = vg::create_context();
+    auto& atlas = vg::get_font_atlas();
+    (void)atlas.build();
+    atlas.set_tex_id(renderer.create_texture(atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data()));
+
+    bool show_demo = true;
+    float clear[4] = {0.10f, 0.10f, 0.12f, 1.0f};
+
+    while (!platform.should_close()) {
+        platform.new_frame();
+        const auto events = platform.poll_events();
+        for (const vg::VgEvent& ev : events)
+            if (ev.type == vg::VgEventType::WindowResize && ev.delta.x > 0 && ev.delta.y > 0) {
+                if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+                g_swap->ResizeBuffers(0, static_cast<UINT>(ev.delta.x), static_cast<UINT>(ev.delta.y), DXGI_FORMAT_UNKNOWN, 0);
+                create_rtv();
+            }
+
+        renderer.new_frame();
+        vg::set_display_size(platform.get_display_size());
+        vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+        vg::feed_events(events);
+        vg::new_frame();
+
+        if (show_demo) vg::show_demo_window(&show_demo);
+        if (vg::begin("Direct3D 10")) {
+            vg::text("Blur: %s", renderer.blur_supported() ? "shaders" : "tint only");
+            (void)vg::color_edit3("Clear", clear);
+            (void)vg::checkbox("Demo window", &show_demo);
+        }
+        vg::end();
+        vg::render();
+
+        if (g_rtv) {
+            g_device->OMSetRenderTargets(1, &g_rtv, nullptr);
+            g_device->ClearRenderTargetView(g_rtv, clear);
+            renderer.render_draw_data(*vg::get_draw_data());
+        }
+        g_swap->Present(1, 0);
+        platform.set_cursor(vg::get_mouse_cursor());
+    }
+
+    renderer.destroy_texture(atlas.tex_id());
+    vg::destroy_context(ctx.get());
+    ctx.reset();
+    renderer.shutdown();
+    if (g_rtv) g_rtv->Release();
+    g_swap->Release();
+    g_device->Release();
+    platform.shutdown();
+    return 0;
+}

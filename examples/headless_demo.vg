@@ -1,0 +1,375 @@
+// =============================================================================
+// VanGUI 2.0 — Headless interactive demo ("VanGUI Studio")
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// A small but real application (dock space, menu bar, sortable table, forms,
+// modal, toasts) driven by *scripted* mouse and keyboard input, rendered with
+// the CPU software renderer. Every interaction is checked against application
+// state, and PNG screenshots are written along the way.
+//
+//   vangui_headless_demo [output_dir]      exit code 0 = every check passed
+//
+// This doubles as the end-to-end test (registered with CTest) and as a
+// reference for driving VanGUI without a window system.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vg_renderer_software.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace vg;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+struct Item { std::string name; i32 qty; f32 price; };
+
+struct App {
+    std::vector<Item> items{
+        {"Copper wire", 40, 3.25f}, {"Resistor 10k", 500, 0.02f}, {"Arduino Nano", 6, 21.90f},
+        {"OLED 0.96\"", 12, 7.40f}, {"Servo SG90", 18, 2.95f},   {"LiPo 1S", 9, 11.50f}};
+    i32  add_clicks = 0;
+    bool auto_save = false;
+    f32  volume = 0.25f;
+    std::string project = "untitled";
+    std::string committed_name;
+    i32  quality = 0;
+    bool show_demo = false;
+    bool deleted = false;
+    std::string filter;
+    VgSortDirection last_sort_dir = VgSortDirection::None;
+    i32 last_sort_col = -1;
+    std::vector<std::string> log;
+    bool layout_built = false;
+    VgID center_node{};
+};
+
+// Rectangles of interesting widgets, captured while the UI is built so the
+// script can aim the mouse at them.
+std::map<std::string, VgRect> g_probe;
+void probe(const std::string& name) { g_probe[name] = {get_item_rect_min(), get_item_rect_max()}; }
+void probe_window(const std::string& name) {
+    const VgVec2 p = get_window_pos();
+    g_probe[name] = {p, p + get_window_size()};
+}
+
+void build_ui(App& app) {
+    // -- Main menu bar ------------------------------------------------------
+    if (begin_main_menu_bar()) {
+        if (begin_menu("File")) {
+            if (menu_item("New project", "Ctrl+N")) { app.project = "untitled"; app.log.emplace_back("new project"); }
+            probe("menu_new");
+            if (menu_item("Show VanGUI demo", {}, &app.show_demo)) app.log.emplace_back("toggled demo");
+            probe("menu_demo");
+            end_menu();
+        }
+        probe("menu_file");
+        if (begin_menu("Theme")) {
+            if (menu_item("Dark"))  style_colors_dark();
+            if (menu_item("Light")) style_colors_light();
+            probe("menu_light");
+            end_menu();
+        }
+        probe("menu_theme");
+        end_main_menu_bar();
+    }
+
+    // -- Dock space with a code-built default layout -------------------------
+    const VgID root = dock_space_over_viewport();
+    if (!app.layout_built) {
+        app.layout_built = true;
+        VgID left{}, rest{}, bottom{}, center{};
+        (void)dock_builder_split(root, VgDockDir::Left, 0.30f, &left, &rest);
+        (void)dock_builder_split(rest, VgDockDir::Down, 0.30f, &bottom, &center);
+        (void)dock_window("Controls", left);
+        (void)dock_window("Inventory", center);
+        (void)dock_window("Log", bottom);
+        app.center_node = center;
+    }
+
+    // -- Controls ---------------------------------------------------------
+    if (begin("Controls")) {
+        separator_text("Project");
+        if (input_text("Name", app.project, VgInputTextFlags::EnterReturnsTrue)) {
+            app.committed_name = app.project;
+            app.log.push_back("renamed to " + app.project);
+            toast_success("Project renamed");
+        }
+        probe("name_input");
+        (void)checkbox("Auto-save", &app.auto_save);
+        probe("autosave");
+        (void)slider_float("Volume", &app.volume, 0.0f, 1.0f, "%.2f");
+        probe("volume");
+        constexpr const char* qualities[] = {"Draft", "Normal", "High", "Ultra"};
+        if (begin_combo("Quality", qualities[app.quality])) {
+            for (i32 i = 0; i < 4; ++i) {
+                if (selectable(qualities[i], i == app.quality)) app.quality = i;
+                probe("quality_" + std::to_string(i));
+            }
+            end_combo();
+            g_probe["quality_open"] = {};
+        } else {
+            g_probe.erase("quality_open");
+        }
+        probe("quality");
+        separator_text("Inventory");
+        if (button("Add item")) {
+            ++app.add_clicks;
+            app.items.push_back({"New part #" + std::to_string(app.add_clicks), app.add_clicks, 1.0f + static_cast<f32>(app.add_clicks)});
+            app.log.emplace_back("added item");
+        }
+        probe("add_button");
+        same_line();
+        if (button("Delete all...")) open_popup("Confirm delete");
+        probe("delete_button");
+        if (begin_popup_modal("Confirm delete", nullptr, VgWindowFlags::AlwaysAutoResize)) {
+            text("Delete all %d items? This cannot be undone.", static_cast<i32>(app.items.size()));
+            if (button("Delete", {120, 0})) { app.items.clear(); app.deleted = true; close_current_popup(); toast_warning("Inventory cleared"); }
+            probe("modal_ok");
+            same_line();
+            if (button("Cancel", {120, 0})) close_current_popup();
+            end_popup();
+        }
+        progress_bar(app.volume, {-1, 0}, "volume");
+    }
+    end();
+
+    // -- Inventory (sortable table) --------------------------------------
+    if (begin("Inventory")) {
+        constexpr auto tf = VgTableFlags::Sortable | VgTableFlags::RowBg | VgTableFlags::Borders | VgTableFlags::Resizable;
+        if (begin_table("items", 3, tf)) {
+            table_setup_column("Part", VgTableColumnFlags::WidthStretch | VgTableColumnFlags::DefaultSort);
+            table_setup_column("Qty", VgTableColumnFlags::WidthFixed, 60.0f);
+            table_setup_column("Price", VgTableColumnFlags::WidthFixed, 80.0f);
+            table_next_row();
+            for (i32 c = 0; c < 3; ++c) {
+                (void)table_set_column_index(c);
+                table_header(table_get_column_name(c));
+                probe("header_" + std::to_string(c));
+            }
+            if (VgTableSortSpecs* s = table_get_sort_specs(); s && s->dirty && s->specs_count > 0) {
+                const VgTableColumnSortSpec spec = s->specs[0];
+                const bool asc = spec.direction != VgSortDirection::Descending;
+                std::ranges::stable_sort(app.items, [&](const Item& a, const Item& b) {
+                    switch (spec.column_index) {
+                        case 1:  return asc ? a.qty < b.qty : a.qty > b.qty;
+                        case 2:  return asc ? a.price < b.price : a.price > b.price;
+                        default: return asc ? a.name < b.name : a.name > b.name;
+                    }
+                });
+                app.last_sort_col = spec.column_index;
+                app.last_sort_dir = spec.direction;
+                s->dirty = false;
+            }
+            for (const Item& it : app.items) {
+                table_next_row();
+                (void)table_next_column(); text_unformatted(it.name);
+                (void)table_next_column(); text("%d", it.qty);
+                (void)table_next_column(); text("$%.2f", static_cast<f64>(it.price));
+            }
+            end_table();
+        }
+    }
+    end();
+
+    // -- Log -------------------------------------------------------------
+    if (begin("Log")) {
+        for (const std::string& line : app.log) bullet_text("%s", line.c_str());
+        if (!app.log.empty()) set_scroll_here_y(1.0f);
+    }
+    end();
+
+    // -- A floating window that the script docks and undocks ------------
+    set_next_window_pos({820, 120}, VgCond::FirstUseEver);
+    set_next_window_size({300, 200}, VgCond::FirstUseEver);
+    if (begin("Inspector")) {
+        probe_window("inspector");
+        text("Selected: %s", app.project.c_str());
+        static const f32 samples[] = {0.1f, 0.5f, 0.3f, 0.9f, 0.6f, 0.8f, 0.4f, 0.7f};
+        plot_lines("##spark", samples, 8, 0, {}, 0.0f, 1.0f, {-1, 60});
+        spinner_ring("##busy");
+        same_line();
+        text_disabled("working...");
+    }
+    end();
+
+    if (app.show_demo) show_demo_window(&app.show_demo);
+    render_toasts();
+}
+
+// ---------------------------------------------------------------------------
+// Harness: runs frames, scripts input, checks results.
+// ---------------------------------------------------------------------------
+struct Harness {
+    App app;
+    VgRendererSoftware renderer;
+    std::string out_dir;
+    i32 checks = 0, failures = 0, shots = 0;
+
+    void frame(i32 n = 1) {
+        for (i32 i = 0; i < n; ++i) {
+            new_frame();
+            build_ui(app);
+            render();
+        }
+    }
+    void move(VgVec2 p) { add_mouse_pos_event(p.x, p.y); frame(); }
+    void down() { add_mouse_button_event(VgMouseButton::Left, true); frame(); }
+    void up()   { add_mouse_button_event(VgMouseButton::Left, false); frame(); }
+    void click(VgVec2 p) { move(p); down(); up(); }
+    void click(const std::string& probe_name) { click(rect(probe_name).center()); }
+    void drag(VgVec2 from, VgVec2 to, i32 steps = 6) {
+        move(from); down();
+        for (i32 i = 1; i <= steps; ++i) {
+            const f32 t = static_cast<f32>(i) / static_cast<f32>(steps);
+            move(from + (to - from) * t);
+        }
+        up();
+    }
+    void key(VgKey k) { add_key_event(k, true); frame(); add_key_event(k, false); frame(); }
+    void type(std::string_view s) { add_input_characters_utf8(s); frame(2); }
+
+    VgRect rect(const std::string& name) {
+        auto it = g_probe.find(name);
+        if (it == g_probe.end()) { std::printf("  !! no probe '%s'\n", name.c_str()); return {}; }
+        return it->second;
+    }
+    void check(bool ok, const char* what) {
+        ++checks;
+        if (!ok) ++failures;
+        std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
+    }
+    void screenshot(const char* name) {
+        renderer.new_frame();
+        renderer.render_draw_data(*get_draw_data());
+        const std::string path = out_dir + "/" + name;
+        const bool ok = renderer.write_png(path.c_str());
+        if (ok) ++shots; else ++failures;      // a missing picture is a failed run, not a footnote
+        std::printf("  [shot] %s (%llu triangles)%s\n", path.c_str(),
+                    static_cast<unsigned long long>(renderer.triangles_drawn()), ok ? "" : "  <write failed>");
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Harness h;
+    h.out_dir = argc > 1 ? argv[1] : ".";
+    {
+        std::error_code ec;                     // the output folder may not exist yet
+        std::filesystem::create_directories(h.out_dir, ec);
+    }
+
+    auto ctx = create_context();
+    set_display_size({1280, 760});
+    set_fixed_delta_time(1.0f / 60.0f);
+    h.renderer.init();
+    h.renderer.resize(1280, 760);
+    (void)get_font_atlas().build();
+    h.renderer.upload_font_atlas(get_font_atlas());
+
+    std::printf("VanGUI %s headless demo\n", get_version());
+    h.move({640, 400});
+    h.frame(3);
+    h.screenshot("scene_01_studio.png");
+
+    std::printf("Widgets\n");
+    h.click("add_button");
+    h.click("add_button");
+    h.check(h.app.add_clicks == 2 && h.app.items.size() == 8, "button: two clicks add two inventory rows");
+
+    h.click("autosave");
+    h.check(h.app.auto_save, "checkbox: click toggles Auto-save on");
+
+    {
+        const VgRect r = h.rect("volume");
+        h.drag({r.min.x + 20.0f, r.center().y}, {r.max.x + 200.0f, r.center().y});
+        h.check(h.app.volume == 1.0f, "slider: dragging past the end clamps to max (1.0)");
+    }
+
+    h.click("name_input");
+    for (i32 i = 0; i < 12; ++i) h.key(VgKey::Backspace);
+    h.type("Rover v2");
+    h.key(VgKey::Enter);
+    h.check(h.app.committed_name == "Rover v2", "input_text: typed text is committed with Enter");
+
+    h.click("quality");
+    h.frame();
+    h.screenshot("scene_02_combo_open.png");
+    h.click("quality_2");
+    h.frame();
+    h.check(h.app.quality == 2 && !g_probe.contains("quality_open"), "combo: picking 'High' selects it and closes the list");
+
+    std::printf("Table\n");
+    h.click("header_2");
+    h.frame();
+    const bool asc = std::ranges::is_sorted(h.app.items, {}, &Item::price);
+    h.check(h.app.last_sort_col == 2 && asc, "table: clicking 'Price' sorts ascending");
+    h.click("header_2");
+    h.frame();
+    const bool desc = std::ranges::is_sorted(h.app.items, std::ranges::greater{}, &Item::price);
+    h.check(h.app.last_sort_dir == VgSortDirection::Descending && desc, "table: clicking again sorts descending");
+    h.screenshot("scene_03_sorted.png");
+
+    std::printf("Windows & docking\n");
+    {
+        const VgRect before = h.rect("inspector");
+        const VgVec2 grab{before.min.x + 60.0f, before.min.y + 10.0f};
+        h.drag(grab, grab + VgVec2{-200.0f, 60.0f});
+        const VgRect after = h.rect("inspector");
+        h.check(std::abs(after.min.x - (before.min.x - 200.0f)) < 1.0f && std::abs(after.min.y - (before.min.y + 60.0f)) < 1.0f,
+                "window: dragging the title bar moves it by the same delta");
+        h.check(!is_window_docked(get_window_id("Inspector")), "docking: window dropped away from targets stays floating");
+    }
+    {
+        // Drag the Inspector title bar onto the compass "right" target of the
+        // Inventory node: it splits that node and docks there.
+        const VgRect ins = h.rect("inspector");
+        const VgVec2 grab{ins.min.x + 60.0f, ins.min.y + 10.0f};
+        h.move(grab); h.down();
+        h.move(grab + VgVec2{10.0f, 10.0f});
+        const VgVec2 target = get_dock_node_rect(h.app.center_node).center() + VgVec2{34.0f, 0.0f};
+        for (i32 i = 1; i <= 6; ++i) h.move(grab + (target - grab) * (static_cast<f32>(i) / 6.0f));
+        h.screenshot("scene_04_dock_targets.png");
+        h.up();
+        h.frame(2);
+        h.check(is_window_docked(get_window_id("Inspector")), "docking: releasing over a drop target docks the window");
+        h.screenshot("scene_05_docked.png");
+    }
+
+    std::printf("Menus, modal, themes\n");
+    h.click("menu_file");
+    h.frame();
+    h.click("menu_demo");
+    h.frame(2);
+    h.check(h.app.show_demo, "menu: File > Show VanGUI demo opens the demo window");
+    h.screenshot("scene_06_demo_window.png");
+
+    h.click("delete_button");
+    h.frame(2);
+    h.screenshot("scene_07_modal.png");
+    h.click("modal_ok");
+    h.frame();
+    h.check(h.app.deleted && h.app.items.empty(), "modal: confirming 'Delete' clears the inventory");
+
+    h.click("menu_theme");
+    h.frame();
+    h.click("menu_light");
+    h.frame(3);
+    h.check(get_style().colors[VgStyleColor::WindowBg].r() > 200, "theme: Theme > Light switches to the light palette");
+    h.screenshot("scene_08_light_theme.png");
+
+    const bool ok = h.failures == 0;
+    std::printf("\n%d/%d checks passed, %d screenshots written to %s\n", h.checks - h.failures, h.checks, h.shots, h.out_dir.c_str());
+    destroy_context(ctx.get());
+    return ok ? 0 : 1;
+}

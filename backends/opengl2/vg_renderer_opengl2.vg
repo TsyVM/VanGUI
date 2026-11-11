@@ -1,0 +1,348 @@
+// =============================================================================
+// VanGUI 2.0 — OpenGL 2 (fixed-function) Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_opengl2. Renders with client-side vertex
+// arrays and the fixed-function pipeline: no shaders, no buffers, works on
+// any OpenGL 1.3+ / compatibility context (old drivers, remote desktops, VMs,
+// embedding in legacy engines). Prefer VgRendererOpenGL3 when you can.
+//
+// Loading: the GL entry points are resolved through `get_proc_address` (set it
+// before init()). On Windows, wglGetProcAddress does not return OpenGL 1.1
+// functions: pass a function that falls back to GetProcAddress on
+// opengl32.dll (vg::gl2::win32_get_proc_address does exactly that).
+//
+// Every piece of GL state it touches is saved and restored, so it can be used
+// in the middle of an application's own rendering. Backdrop blur needs
+// framebuffer objects, so blur commands show their tint only.
+//
+// Header-style: all members are defined in the class.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#if defined(_WIN32) && !defined(APIENTRY)
+#define VG_GL2_APIENTRY __stdcall
+#elif defined(APIENTRY)
+#define VG_GL2_APIENTRY APIENTRY
+#else
+#define VG_GL2_APIENTRY
+#endif
+
+namespace vg {
+
+namespace gl2 {
+
+using GLenum = unsigned int;
+using GLboolean = unsigned char;
+using GLbitfield = unsigned int;
+using GLint = int;
+using GLuint = unsigned int;
+using GLsizei = int;
+using GLfloat = float;
+using GLdouble = double;
+
+inline constexpr GLenum TRIANGLES = 0x0004, SRC_ALPHA = 0x0302, ONE_MINUS_SRC_ALPHA = 0x0303, ONE = 1;
+inline constexpr GLenum FRONT_AND_BACK = 0x0408, FRONT = 0x0404, BACK = 0x0405;
+inline constexpr GLenum CULL_FACE = 0x0B44, LIGHTING = 0x0B50, DEPTH_TEST = 0x0B71, STENCIL_TEST = 0x0B90;
+inline constexpr GLenum POLYGON_MODE = 0x0B40, SHADE_MODEL = 0x0B54, VIEWPORT = 0x0BA2, BLEND = 0x0BE2;
+inline constexpr GLenum SCISSOR_BOX = 0x0C10, SCISSOR_TEST = 0x0C11, TEXTURE_2D = 0x0DE1, ALPHA_TEST = 0x0BC0;
+inline constexpr GLenum UNPACK_ROW_LENGTH = 0x0CF2, UNPACK_ALIGNMENT = 0x0CF5;
+inline constexpr GLenum UNSIGNED_BYTE = 0x1401, UNSIGNED_SHORT = 0x1403, UNSIGNED_INT = 0x1405, FLOAT = 0x1406;
+inline constexpr GLenum MODELVIEW = 0x1700, PROJECTION = 0x1701, TEXTURE = 0x1702, RGBA = 0x1908;
+inline constexpr GLenum FILL = 0x1B02, SMOOTH = 0x1D01, MODULATE = 0x2100, TEXTURE_ENV_MODE = 0x2200, TEXTURE_ENV = 0x2300;
+inline constexpr GLenum LINEAR = 0x2601, NEAREST = 0x2600, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_MIN_FILTER = 0x2801;
+inline constexpr GLenum TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803, CLAMP_TO_EDGE = 0x812F;
+inline constexpr GLenum TEXTURE_BINDING_2D = 0x8069, VERTEX_ARRAY = 0x8074, NORMAL_ARRAY = 0x8075;
+inline constexpr GLenum COLOR_ARRAY = 0x8076, TEXTURE_COORD_ARRAY = 0x8078, CURRENT_PROGRAM = 0x8B8D;
+inline constexpr GLenum ARRAY_BUFFER_BINDING = 0x8894, ELEMENT_ARRAY_BUFFER_BINDING = 0x8895;
+inline constexpr GLenum ARRAY_BUFFER = 0x8892, ELEMENT_ARRAY_BUFFER = 0x8893;
+inline constexpr GLbitfield ENABLE_BIT = 0x00002000, COLOR_BUFFER_BIT = 0x00004000, TRANSFORM_BIT = 0x00001000;
+
+#define VG_GL2_FUNCTIONS(X) \
+    X(void, glBindTexture, (GLenum, GLuint)) \
+    X(void, glBlendFunc, (GLenum, GLenum)) \
+    X(void, glColorPointer, (GLint, GLenum, GLsizei, const void*)) \
+    X(void, glDeleteTextures, (GLsizei, const GLuint*)) \
+    X(void, glDisable, (GLenum)) \
+    X(void, glDisableClientState, (GLenum)) \
+    X(void, glDrawElements, (GLenum, GLsizei, GLenum, const void*)) \
+    X(void, glEnable, (GLenum)) \
+    X(void, glEnableClientState, (GLenum)) \
+    X(void, glGenTextures, (GLsizei, GLuint*)) \
+    X(void, glGetIntegerv, (GLenum, GLint*)) \
+    X(void, glGetTexEnviv, (GLenum, GLenum, GLint*)) \
+    X(void, glLoadIdentity, ()) \
+    X(void, glMatrixMode, (GLenum)) \
+    X(void, glOrtho, (GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble)) \
+    X(void, glPixelStorei, (GLenum, GLint)) \
+    X(void, glPolygonMode, (GLenum, GLenum)) \
+    X(void, glPopAttrib, ()) \
+    X(void, glPopMatrix, ()) \
+    X(void, glPushAttrib, (GLbitfield)) \
+    X(void, glPushMatrix, ()) \
+    X(void, glScissor, (GLint, GLint, GLsizei, GLsizei)) \
+    X(void, glShadeModel, (GLenum)) \
+    X(void, glTexCoordPointer, (GLint, GLenum, GLsizei, const void*)) \
+    X(void, glTexEnvi, (GLenum, GLenum, GLint)) \
+    X(void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)) \
+    X(void, glTexParameteri, (GLenum, GLenum, GLint)) \
+    X(void, glVertexPointer, (GLint, GLenum, GLsizei, const void*)) \
+    X(void, glViewport, (GLint, GLint, GLsizei, GLsizei))
+
+/// Optional (GL 1.5 / 2.0): a compatibility context may have a program or
+/// buffers bound that would break client-side arrays; they are unbound if available.
+#define VG_GL2_OPTIONAL(X) \
+    X(void, glUseProgram, (GLuint)) \
+    X(void, glBindBuffer, (GLenum, GLuint))
+
+struct Functions {
+#define VG_GL2_DECLARE(ret, name, params) ret (VG_GL2_APIENTRY* name) params = nullptr;
+    VG_GL2_FUNCTIONS(VG_GL2_DECLARE)
+    VG_GL2_OPTIONAL(VG_GL2_DECLARE)
+#undef VG_GL2_DECLARE
+
+    /// Returns the number of required functions that could not be resolved.
+    int load(void* (*get_proc)(const char*)) {
+        if (!get_proc) return -1;
+        int missing = 0;
+#define VG_GL2_LOAD(ret, name, params) name = reinterpret_cast<ret (VG_GL2_APIENTRY*) params>(get_proc(#name)); if (!name) ++missing;
+        VG_GL2_FUNCTIONS(VG_GL2_LOAD)
+#undef VG_GL2_LOAD
+#define VG_GL2_LOAD_OPT(ret, name, params) name = reinterpret_cast<ret (VG_GL2_APIENTRY*) params>(get_proc(#name));
+        VG_GL2_OPTIONAL(VG_GL2_LOAD_OPT)
+#undef VG_GL2_LOAD_OPT
+        return missing;
+    }
+};
+
+#if defined(_WIN32)
+/// get_proc_address for WGL: wglGetProcAddress, then opengl32.dll exports
+/// (which is where every OpenGL 1.1 function lives).
+inline void* win32_get_proc_address(const char* name) {
+    static HMODULE lib = LoadLibraryW(L"opengl32.dll");
+    if (!lib || !name) return nullptr;
+    using PFN_wglGetProcAddress = PROC (WINAPI*)(LPCSTR);
+    static auto wgl_get = reinterpret_cast<PFN_wglGetProcAddress>(reinterpret_cast<void*>(GetProcAddress(lib, "wglGetProcAddress")));
+    void* p = wgl_get ? reinterpret_cast<void*>(wgl_get(name)) : nullptr;
+    const auto v = reinterpret_cast<std::uintptr_t>(p);
+    if (v <= 3 || v == static_cast<std::uintptr_t>(-1)) p = reinterpret_cast<void*>(GetProcAddress(lib, name));
+    return p;
+}
+#endif
+
+} // namespace gl2
+
+class VgRendererOpenGL2 {
+public:
+    /// Set before init().
+    void* (*get_proc_address)(const char* name) = nullptr;
+
+    bool init() {
+        const int missing = gl_.load(get_proc_address);
+        if (missing != 0) {
+            debug_log("opengl2: %d GL entry points missing (set get_proc_address before init())", missing);
+            ready_ = false;
+            return false;
+        }
+        ready_ = true;
+        return true;
+    }
+
+    void shutdown() {
+        if (ready_) for (gl2::GLuint t : textures_) gl_.glDeleteTextures(1, &t);
+        textures_.clear();
+        ready_ = false;
+    }
+
+    void new_frame() {}
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        using namespace gl2;
+        if (!ready_ || !pixels || width == 0 || height == 0 || width > 16384 || height > 16384) return VgTextureID::None;
+        GLint last = 0, last_align = 4, last_row = 0;
+        gl_.glGetIntegerv(TEXTURE_BINDING_2D, &last);
+        gl_.glGetIntegerv(UNPACK_ALIGNMENT, &last_align);
+        gl_.glGetIntegerv(UNPACK_ROW_LENGTH, &last_row);
+        GLuint tex = 0;
+        gl_.glGenTextures(1, &tex);
+        if (!tex) return VgTextureID::None;
+        gl_.glBindTexture(TEXTURE_2D, tex);
+        gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
+        gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
+        gl_.glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
+        gl_.glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
+        gl_.glPixelStorei(UNPACK_ROW_LENGTH, 0);
+        gl_.glPixelStorei(UNPACK_ALIGNMENT, 1);
+        gl_.glTexImage2D(TEXTURE_2D, 0, static_cast<GLint>(RGBA), static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0,
+                         RGBA, UNSIGNED_BYTE, pixels);
+        gl_.glPixelStorei(UNPACK_ALIGNMENT, last_align);
+        gl_.glPixelStorei(UNPACK_ROW_LENGTH, last_row);
+        gl_.glBindTexture(TEXTURE_2D, static_cast<GLuint>(last));
+        textures_.push_back(tex);
+        return static_cast<VgTextureID>(tex);
+    }
+
+    void destroy_texture(VgTextureID id) {
+        const auto tex = static_cast<gl2::GLuint>(static_cast<u64>(id));
+        const auto it = std::find(textures_.begin(), textures_.end(), tex);
+        if (!ready_ || tex == 0 || it == textures_.end()) return;   // only ours, each once
+        gl_.glDeleteTextures(1, &tex);
+        textures_.erase(it);
+    }
+
+    void render_draw_data(const VgDrawData& dd) {
+        using namespace gl2;
+        if (!ready_) return;
+        const f32 fb_w = dd.display_size.x * dd.framebuffer_scale.x;
+        const f32 fb_h = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+
+        // Backup GL state
+        GLint last_texture = 0, last_polygon_mode[2] = {0, 0}, last_viewport[4] = {}, last_scissor[4] = {};
+        GLint last_shade = 0, last_env = 0, last_program = 0, last_array = 0, last_element = 0;
+        gl_.glGetIntegerv(TEXTURE_BINDING_2D, &last_texture);
+        gl_.glGetIntegerv(POLYGON_MODE, last_polygon_mode);
+        gl_.glGetIntegerv(VIEWPORT, last_viewport);
+        gl_.glGetIntegerv(SCISSOR_BOX, last_scissor);
+        gl_.glGetIntegerv(SHADE_MODEL, &last_shade);
+        gl_.glGetTexEnviv(TEXTURE_ENV, TEXTURE_ENV_MODE, &last_env);
+        if (gl_.glUseProgram) gl_.glGetIntegerv(CURRENT_PROGRAM, &last_program);
+        if (gl_.glBindBuffer) {
+            gl_.glGetIntegerv(ARRAY_BUFFER_BINDING, &last_array);
+            gl_.glGetIntegerv(ELEMENT_ARRAY_BUFFER_BINDING, &last_element);
+        }
+        gl_.glPushAttrib(ENABLE_BIT | COLOR_BUFFER_BIT | TRANSFORM_BIT);
+        gl_.glMatrixMode(PROJECTION);
+        gl_.glPushMatrix();
+        gl_.glMatrixMode(MODELVIEW);
+        gl_.glPushMatrix();
+
+        setup_render_state(dd, fb_w, fb_h);
+        const VgVec2 off = dd.display_pos, sc = dd.framebuffer_scale;
+        const GLenum idx_type = sizeof(VgDrawIdx) == 2 ? UNSIGNED_SHORT : UNSIGNED_INT;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            if (vtx.empty() || idx.empty()) continue;
+            const char* base = reinterpret_cast<const char*>(vtx.data());
+            gl_.glVertexPointer(2, FLOAT, sizeof(VgDrawVert), base + offsetof(VgDrawVert, pos));
+            gl_.glTexCoordPointer(2, FLOAT, sizeof(VgDrawVert), base + offsetof(VgDrawVert, uv));
+            gl_.glColorPointer(4, UNSIGNED_BYTE, sizeof(VgDrawVert), base + offsetof(VgDrawVert, col));
+            bool nearest = false;   // VgDrawList::add_sampler_filter; every list starts linear
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                    nearest = filter == VgSamplerFilter::Nearest;
+                    continue;
+                }
+                if (VgDrawList::is_blur_command(cmd) && !run_blur_handler(*list, cmd)) continue;   // no FBO blur: tint, or the app's set_blur_handler()
+                if (cmd.callback) {
+                    cmd.callback(cmd, cmd.user_data);
+                    setup_render_state(dd, fb_w, fb_h);
+                    gl_.glVertexPointer(2, FLOAT, sizeof(VgDrawVert), base + offsetof(VgDrawVert, pos));
+                    gl_.glTexCoordPointer(2, FLOAT, sizeof(VgDrawVert), base + offsetof(VgDrawVert, uv));
+                    gl_.glColorPointer(4, UNSIGNED_BYTE, sizeof(VgDrawVert), base + offsetof(VgDrawVert, col));
+                    continue;
+                }
+                if (cmd.elem_count == 0 || static_cast<usize>(cmd.idx_offset) + cmd.elem_count > idx.size()) continue;
+                const f32 x0 = std::clamp((cmd.clip_rect.min.x - off.x) * sc.x, 0.0f, fb_w);
+                const f32 y0 = std::clamp((cmd.clip_rect.min.y - off.y) * sc.y, 0.0f, fb_h);
+                const f32 x1 = std::clamp((cmd.clip_rect.max.x - off.x) * sc.x, 0.0f, fb_w);
+                const f32 y1 = std::clamp((cmd.clip_rect.max.y - off.y) * sc.y, 0.0f, fb_h);
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                gl_.glScissor(static_cast<GLint>(x0), static_cast<GLint>(fb_h - y1), static_cast<GLsizei>(x1 - x0), static_cast<GLsizei>(y1 - y0));
+                gl_.glBindTexture(TEXTURE_2D, static_cast<GLuint>(static_cast<u64>(cmd.texture_id)));
+                if (nearest) {
+                    gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(NEAREST));
+                    gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(NEAREST));
+                }
+                gl_.glDrawElements(TRIANGLES, static_cast<GLsizei>(cmd.elem_count), idx_type, idx.data() + cmd.idx_offset);
+                if (nearest) {
+                    gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
+                    gl_.glTexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
+                }
+            }
+        }
+
+        // Restore
+        gl_.glDisableClientState(COLOR_ARRAY);
+        gl_.glDisableClientState(TEXTURE_COORD_ARRAY);
+        gl_.glDisableClientState(VERTEX_ARRAY);
+        gl_.glBindTexture(TEXTURE_2D, static_cast<GLuint>(last_texture));
+        gl_.glMatrixMode(MODELVIEW);
+        gl_.glPopMatrix();
+        gl_.glMatrixMode(PROJECTION);
+        gl_.glPopMatrix();
+        gl_.glPopAttrib();
+        gl_.glPolygonMode(FRONT, static_cast<GLenum>(last_polygon_mode[0]));
+        gl_.glPolygonMode(BACK, static_cast<GLenum>(last_polygon_mode[1]));
+        gl_.glViewport(last_viewport[0], last_viewport[1], last_viewport[2], last_viewport[3]);
+        gl_.glScissor(last_scissor[0], last_scissor[1], last_scissor[2], last_scissor[3]);
+        gl_.glShadeModel(static_cast<GLenum>(last_shade));
+        gl_.glTexEnvi(TEXTURE_ENV, TEXTURE_ENV_MODE, last_env);
+        if (gl_.glUseProgram) gl_.glUseProgram(static_cast<GLuint>(last_program));
+        if (gl_.glBindBuffer) {
+            gl_.glBindBuffer(ARRAY_BUFFER, static_cast<GLuint>(last_array));
+            gl_.glBindBuffer(ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(last_element));
+        }
+    }
+
+    VG_NODISCARD bool ready() const noexcept { return ready_; }
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size(); }
+
+private:
+    void setup_render_state(const VgDrawData& dd, f32 fb_w, f32 fb_h) {
+        using namespace gl2;
+        if (gl_.glUseProgram) gl_.glUseProgram(0);
+        if (gl_.glBindBuffer) { gl_.glBindBuffer(ARRAY_BUFFER, 0); gl_.glBindBuffer(ELEMENT_ARRAY_BUFFER, 0); }
+        gl_.glEnable(BLEND);
+        gl_.glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
+        gl_.glDisable(CULL_FACE);
+        gl_.glDisable(DEPTH_TEST);
+        gl_.glDisable(STENCIL_TEST);
+        gl_.glDisable(LIGHTING);
+        gl_.glDisable(ALPHA_TEST);
+        gl_.glEnable(SCISSOR_TEST);
+        gl_.glEnableClientState(VERTEX_ARRAY);
+        gl_.glEnableClientState(TEXTURE_COORD_ARRAY);
+        gl_.glEnableClientState(COLOR_ARRAY);
+        gl_.glDisableClientState(NORMAL_ARRAY);
+        gl_.glEnable(TEXTURE_2D);
+        gl_.glPolygonMode(FRONT_AND_BACK, FILL);
+        gl_.glShadeModel(SMOOTH);
+        gl_.glTexEnvi(TEXTURE_ENV, TEXTURE_ENV_MODE, static_cast<GLint>(MODULATE));
+        gl_.glViewport(0, 0, static_cast<GLsizei>(fb_w), static_cast<GLsizei>(fb_h));
+        gl_.glMatrixMode(PROJECTION);       // pushed once in render_draw_data()
+        gl_.glLoadIdentity();
+        gl_.glOrtho(static_cast<GLdouble>(dd.display_pos.x), static_cast<GLdouble>(dd.display_pos.x + dd.display_size.x),
+                    static_cast<GLdouble>(dd.display_pos.y + dd.display_size.y), static_cast<GLdouble>(dd.display_pos.y), -1.0, 1.0);
+        gl_.glMatrixMode(MODELVIEW);
+        gl_.glLoadIdentity();
+    }
+
+    gl2::Functions            gl_;
+    bool                      ready_ = false;
+    std::vector<gl2::GLuint>  textures_;
+};
+
+static_assert(VgRendererConcept<VgRendererOpenGL2>, "VgRendererOpenGL2 must satisfy VgRendererConcept");
+
+} // namespace vg

@@ -1,0 +1,1137 @@
+// =============================================================================
+// VanGUI 2.0 — Direct3D 12 Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Satisfies VgRendererConcept for D3D12 applications.
+// Manages root signatures, pipeline state, descriptor heaps, and GPU uploads.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+#include "vangui/draw/vg_blur.h"
+
+#ifdef _WIN32
+
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#endif
+
+namespace vg {
+
+using Microsoft::WRL::ComPtr;
+
+// ---------------------------------------------------------------------------
+// Frame resources — one per frame in flight
+// ---------------------------------------------------------------------------
+
+struct VgDx12FrameResources {
+    ComPtr<ID3D12Resource>        vtx_buffer;
+    ComPtr<ID3D12Resource>        idx_buffer;
+    i32                           vtx_buffer_size = 0;
+    i32                           idx_buffer_size = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Texture entry
+// ---------------------------------------------------------------------------
+
+struct VgDx12Texture {
+    ComPtr<ID3D12Resource>        resource;
+    D3D12_CPU_DESCRIPTOR_HANDLE   cpu_handle = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE   gpu_handle = {};
+    u32                           heap_index  = 0;
+    bool                          in_use      = false;
+};
+
+// ---------------------------------------------------------------------------
+// Renderer state
+// ---------------------------------------------------------------------------
+
+class VgRendererDx12 {
+public:
+    bool init();
+    void shutdown();
+    void new_frame();
+    void render_draw_data(const VgDrawData& draw_data);
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels);
+    void destroy_texture(VgTextureID tex_id);
+
+    // Configuration — must be set before init()
+    ID3D12Device*              device           = nullptr;
+    ID3D12GraphicsCommandList* cmd_list         = nullptr;
+    DXGI_FORMAT                rtv_format       = DXGI_FORMAT_R8G8B8A8_UNORM;
+    u32                        num_frames_in_flight = 2;
+
+    /// Backdrop blur needs the render target VanGUI is drawn into, because
+    /// D3D12 cannot be asked what is bound. Call every frame before
+    /// render_draw_data() (the back buffer changes each frame). The target must
+    /// be in D3D12_RESOURCE_STATE_RENDER_TARGET and single-sampled. Without a
+    /// target, blur commands draw only their tint.
+    void set_render_target(ID3D12Resource* target, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                           const D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr) {
+        target_ = target;
+        target_rtv_ = rtv;
+        has_target_dsv_ = dsv != nullptr;
+        target_dsv_ = dsv ? *dsv : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    }
+    void set_blur_enabled(bool on) noexcept { blur_enabled_ = on; }
+    VG_NODISCARD bool blur_supported() const noexcept { return blur_composite_ != nullptr; }
+
+private:
+    bool create_device_objects();
+    void destroy_device_objects();
+    bool create_root_signature();
+    bool create_pipeline_state();
+    void setup_render_state(const VgDrawData& dd, VgDx12FrameResources* fr);
+    u32  alloc_descriptor();
+    void free_descriptor(u32 index);
+
+    ComPtr<ID3D12RootSignature>    root_signature_;
+    ComPtr<ID3D12PipelineState>    pipeline_state_;
+    ComPtr<ID3D12DescriptorHeap>   srv_heap_;
+    u32                            srv_heap_size_    = 64;
+    u32                            srv_heap_next_    = 1;  // 0 = font atlas
+    std::vector<bool>              srv_heap_used_;
+
+    std::vector<VgDx12FrameResources> frame_resources_;
+    u32                            frame_index_ = 0;
+
+    std::vector<VgDx12Texture>     textures_;
+    std::vector<u32>               free_slots_;
+    VgTextureID                    font_tex_id_ = VgTextureID::None;
+
+    // Resources the GPU may still read (upload buffers of new textures,
+    // destroyed textures): released num_frames_in_flight + 1 frames later.
+    struct Garbage {
+        u64                    frame = 0;
+        ComPtr<ID3D12Resource> resource;
+        u32                    heap_index = 0;
+    };
+    std::vector<Garbage>           garbage_;
+    u64                            frame_counter_ = 0;
+    void collect_garbage(bool everything);
+
+    // ---- Backdrop blur (port of 1.x vangui_impl_dx12.cpp) ----
+    //   target --copy--> source --down--> a --across--> b --down--> a --composite--> target
+    struct BlurTex {
+        ComPtr<ID3D12Resource>      res;
+        u32                         heap_index = 0;
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};          // fixed slot in blur_rtv_heap_ (a and b)
+        D3D12_RESOURCE_STATES       state = D3D12_RESOURCE_STATE_COMMON;
+        DXGI_FORMAT                 format = DXGI_FORMAT_UNKNOWN;
+        i32                         w = 0, h = 0;
+    };
+    /// Root constants: 44 of the 64 DWORDs; taps packed two to a float4.
+    struct BlurParams {
+        f32 step[4], scale[4], rect[4], region[4], misc[4];
+        f32 taps[blur::k_max_taps / 2][4];
+    };
+    static_assert(sizeof(BlurParams) == 44 * 4, "blur root constants");
+
+    ComPtr<ID3D12RootSignature>    blur_root_;
+    ComPtr<ID3D12PipelineState>    blur_down_, blur_blur_, blur_composite_;
+    ComPtr<ID3D12DescriptorHeap>   blur_rtv_heap_;
+    BlurTex                        blur_source_, blur_a_, blur_b_;
+    ID3D12Resource*                target_ = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE    target_rtv_{}, target_dsv_{};
+    bool                           has_target_dsv_ = false;
+    bool                           blur_enabled_ = true;
+
+    bool create_blur_objects();
+    void destroy_blur_objects();
+    void drop_blur_tex(BlurTex& t, bool deferred);
+    bool ensure_blur_tex(BlurTex& t, i32 w, i32 h, DXGI_FORMAT resource_format, DXGI_FORMAT view_format, bool render_target);
+    void blur_transition(BlurTex& t, D3D12_RESOURCE_STATES to);
+    void barrier(ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+    void blur_pass(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_HANDLE rtv, D3D12_GPU_DESCRIPTOR_HANDLE src,
+                   f32 vw, f32 vh, const D3D12_RECT& scissor, const BlurParams& p);
+    void apply_blur(const VgBlurRequest& req, const VgDrawData& dd);
+};
+
+// ---------------------------------------------------------------------------
+// HLSL shaders (embedded)
+// ---------------------------------------------------------------------------
+
+static const char* g_vs_hlsl = R"(
+cbuffer vertexBuffer : register(b0) {
+    float4x4 ProjectionMatrix;
+};
+struct VS_INPUT {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+struct PS_INPUT {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+PS_INPUT main(VS_INPUT input) {
+    PS_INPUT output;
+    output.pos = mul(ProjectionMatrix, float4(input.pos.xy, 0.0, 1.0));
+    output.col = input.col;
+    output.uv  = input.uv;
+    return output;
+}
+)";
+
+static const char* g_ps_hlsl = R"(
+struct PS_INPUT {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+SamplerState sampler0 : register(s0);
+Texture2D texture0 : register(t0);
+float4 main(PS_INPUT input) : SV_Target {
+    float4 out_col = input.col * texture0.Sample(sampler0, input.uv);
+    return out_col;
+}
+)";
+
+// ---------------------------------------------------------------------------
+// Init / Shutdown
+// ---------------------------------------------------------------------------
+
+inline bool VgRendererDx12::init() {
+    VG_ASSERT(device && "D3D12 device must be set before init");
+    if (!device) return false;
+
+    frame_resources_.resize(num_frames_in_flight);
+
+    return create_device_objects();
+}
+
+inline void VgRendererDx12::collect_garbage(bool everything) {
+    const u64 keep = static_cast<u64>(num_frames_in_flight) + 1u;
+    for (auto it = garbage_.begin(); it != garbage_.end();) {
+        if (everything || frame_counter_ >= it->frame + keep) {
+            if (it->heap_index) free_descriptor(it->heap_index);
+            it = garbage_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+/// The caller must have waited for the GPU to go idle (as for any D3D12
+/// teardown) before shutdown().
+inline void VgRendererDx12::shutdown() {
+    collect_garbage(true);
+    destroy_device_objects();
+    frame_resources_.clear();
+    textures_.clear();
+    free_slots_.clear();
+}
+
+inline void VgRendererDx12::new_frame() {
+    collect_garbage(false);
+    if (!pipeline_state_) {
+        create_device_objects();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root Signature
+// ---------------------------------------------------------------------------
+
+inline bool VgRendererDx12::create_root_signature() {
+    D3D12_DESCRIPTOR_RANGE desc_range = {};
+    desc_range.RangeType          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    desc_range.NumDescriptors     = 1;
+    desc_range.BaseShaderRegister = 0;
+    desc_range.RegisterSpace      = 0;
+    desc_range.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_ROOT_PARAMETER params[2] = {};
+    // [0] = CBV inline (projection matrix)
+    params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister  = 0;
+    params[0].Constants.RegisterSpace   = 0;
+    params[0].Constants.Num32BitValues  = 16;  // float4x4
+    params[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_VERTEX;
+    // [1] = SRV descriptor table
+    params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges   = &desc_range;
+    params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC static_sampler = {};
+    static_sampler.Filter           = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    static_sampler.AddressU         = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    static_sampler.AddressV         = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    static_sampler.AddressW         = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    static_sampler.ComparisonFunc   = D3D12_COMPARISON_FUNC_ALWAYS;
+    static_sampler.ShaderRegister   = 0;
+    static_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC desc = {};
+    desc.NumParameters     = 2;
+    desc.pParameters       = params;
+    desc.NumStaticSamplers = 1;
+    desc.pStaticSamplers   = &static_sampler;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+                 D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                 D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                 D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> error;
+    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                              &blob, &error);
+    if (FAILED(hr)) return false;
+
+    hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                     IID_PPV_ARGS(&root_signature_));
+    return SUCCEEDED(hr);
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline State
+// ---------------------------------------------------------------------------
+
+inline bool VgRendererDx12::create_pipeline_state() {
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    UINT compile_flags = 0;
+
+    HRESULT hr = D3DCompile(g_vs_hlsl, strlen(g_vs_hlsl), nullptr, nullptr, nullptr,
+                            "main", "vs_5_0", compile_flags, 0, &vs_blob, nullptr);
+    if (FAILED(hr)) return false;
+
+    hr = D3DCompile(g_ps_hlsl, strlen(g_ps_hlsl), nullptr, nullptr, nullptr,
+                    "main", "ps_5_0", compile_flags, 0, &ps_blob, nullptr);
+    if (FAILED(hr)) return false;
+
+    // Input layout matching VgDrawVert
+    D3D12_INPUT_ELEMENT_DESC input_layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 8,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,  0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    };
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
+    pso_desc.pRootSignature                    = root_signature_.Get();
+    pso_desc.VS.pShaderBytecode                = vs_blob->GetBufferPointer();
+    pso_desc.VS.BytecodeLength                 = vs_blob->GetBufferSize();
+    pso_desc.PS.pShaderBytecode                = ps_blob->GetBufferPointer();
+    pso_desc.PS.BytecodeLength                 = ps_blob->GetBufferSize();
+    pso_desc.InputLayout.pInputElementDescs    = input_layout;
+    pso_desc.InputLayout.NumElements           = 3;
+    pso_desc.NodeMask                          = 1;
+    pso_desc.PrimitiveTopologyType             = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets                  = 1;
+    pso_desc.RTVFormats[0]                     = rtv_format;
+    pso_desc.SampleDesc.Count                  = 1;
+    pso_desc.Flags                             = D3D12_PIPELINE_STATE_FLAG_NONE;
+
+    // Rasterizer
+    pso_desc.RasterizerState.FillMode              = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode              = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable       = TRUE;
+
+    // Blend (premultiplied alpha)
+    auto& rt_blend = pso_desc.BlendState.RenderTarget[0];
+    rt_blend.BlendEnable           = TRUE;
+    rt_blend.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+    rt_blend.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+    rt_blend.BlendOp               = D3D12_BLEND_OP_ADD;
+    rt_blend.SrcBlendAlpha         = D3D12_BLEND_ONE;
+    rt_blend.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+    rt_blend.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+    rt_blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    // Depth/stencil off
+    pso_desc.DepthStencilState.DepthEnable   = FALSE;
+    pso_desc.DepthStencilState.StencilEnable = FALSE;
+
+    pso_desc.SampleMask = UINT_MAX;
+
+    hr = device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pipeline_state_));
+    return SUCCEEDED(hr);
+}
+
+// ---------------------------------------------------------------------------
+// Device objects
+// ---------------------------------------------------------------------------
+
+inline bool VgRendererDx12::create_device_objects() {
+    if (pipeline_state_) return true;
+
+    // Create SRV descriptor heap
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+    heap_desc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = srv_heap_size_;
+    heap_desc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    HRESULT hr = device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&srv_heap_));
+    if (FAILED(hr)) return false;
+
+    srv_heap_used_.resize(srv_heap_size_, false);
+    srv_heap_used_[0] = true;  // reserved for font
+
+    if (!create_root_signature()) return false;
+    if (!create_pipeline_state()) return false;
+    if (!create_blur_objects()) debug_log("dx12: backdrop blur unavailable (panels show their tint only)");
+
+    return true;
+}
+
+inline void VgRendererDx12::destroy_device_objects() {
+    destroy_blur_objects();
+    pipeline_state_.Reset();
+    root_signature_.Reset();
+    srv_heap_.Reset();
+    for (auto& fr : frame_resources_) {
+        fr.vtx_buffer.Reset();
+        fr.idx_buffer.Reset();
+    }
+    for (auto& tex : textures_) {
+        tex.resource.Reset();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor allocation
+// ---------------------------------------------------------------------------
+
+inline u32 VgRendererDx12::alloc_descriptor() {
+    for (u32 i = 1; i < srv_heap_size_; ++i) {
+        if (!srv_heap_used_[i]) {
+            srv_heap_used_[i] = true;
+            return i;
+        }
+    }
+    VG_ASSERT(false && "SRV descriptor heap exhausted");
+    return 0;
+}
+
+inline void VgRendererDx12::free_descriptor(u32 index) {
+    if (index > 0 && index < srv_heap_size_) {
+        srv_heap_used_[index] = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture management
+// ---------------------------------------------------------------------------
+
+inline VgTextureID VgRendererDx12::create_texture(u32 width, u32 height, const u8* pixels) {
+    if (!device || !pixels || !srv_heap_ || width == 0 || height == 0 ||
+        width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        return VgTextureID::None;
+
+    VgDx12Texture tex;
+    tex.heap_index = alloc_descriptor();
+    if (tex.heap_index == 0) return VgTextureID::None;   // heap full: never overwrite the font slot
+    tex.in_use = true;
+
+    // Create the texture resource
+    D3D12_HEAP_PROPERTIES heap_props = {};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC res_desc = {};
+    res_desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    res_desc.Width            = width;
+    res_desc.Height           = height;
+    res_desc.DepthOrArraySize = 1;
+    res_desc.MipLevels        = 1;
+    res_desc.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+    res_desc.SampleDesc.Count = 1;
+    res_desc.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    res_desc.Flags            = D3D12_RESOURCE_FLAG_NONE;
+
+    HRESULT hr = device->CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_NONE, &res_desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+        IID_PPV_ARGS(&tex.resource));
+
+    if (FAILED(hr)) {
+        free_descriptor(tex.heap_index);
+        return VgTextureID::None;
+    }
+
+    // Upload buffer
+    u64 upload_size = 0;
+    device->GetCopyableFootprints(&res_desc, 0, 1, 0, nullptr, nullptr, nullptr, &upload_size);
+
+    D3D12_HEAP_PROPERTIES upload_heap = {};
+    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC upload_desc = {};
+    upload_desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    upload_desc.Width            = upload_size;
+    upload_desc.Height           = 1;
+    upload_desc.DepthOrArraySize = 1;
+    upload_desc.MipLevels        = 1;
+    upload_desc.Format           = DXGI_FORMAT_UNKNOWN;
+    upload_desc.SampleDesc.Count = 1;
+    upload_desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ComPtr<ID3D12Resource> upload_buffer;
+    hr = device->CreateCommittedResource(
+        &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&upload_buffer));
+
+    if (SUCCEEDED(hr)) {
+        void* mapped = nullptr;
+        D3D12_RANGE range = {0, 0};
+        upload_buffer->Map(0, &range, &mapped);
+        if (mapped) {
+            u32 row_pitch = width * 4;
+            for (u32 y = 0; y < height; ++y) {
+                std::memcpy(static_cast<u8*>(mapped) + y * ((row_pitch + 255) & ~255u),
+                           pixels + y * row_pitch, row_pitch);
+            }
+            upload_buffer->Unmap(0, nullptr);
+        }
+
+        // Copy from upload buffer to texture (requires a command list)
+        D3D12_TEXTURE_COPY_LOCATION src_loc = {};
+        src_loc.pResource = upload_buffer.Get();
+        src_loc.Type      = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        device->GetCopyableFootprints(&res_desc, 0, 1, 0,
+                                      &src_loc.PlacedFootprint, nullptr, nullptr, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
+        dst_loc.pResource        = tex.resource.Get();
+        dst_loc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst_loc.SubresourceIndex = 0;
+
+        if (cmd_list) {
+            cmd_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+
+            // Transition to shader resource
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource   = tex.resource.Get();
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmd_list->ResourceBarrier(1, &barrier);
+        }
+        // The copy executes later on the GPU: keep the upload buffer alive
+        // until that frame has certainly finished.
+        Garbage g;
+        g.frame = frame_counter_;
+        g.resource = upload_buffer;
+        garbage_.push_back(std::move(g));
+    }
+
+    // Create SRV
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+    srv_desc.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv_desc.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels       = 1;
+    srv_desc.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+    u32 descriptor_size = device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    tex.cpu_handle = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    tex.cpu_handle.ptr += tex.heap_index * descriptor_size;
+    tex.gpu_handle = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    tex.gpu_handle.ptr += tex.heap_index * descriptor_size;
+
+    device->CreateShaderResourceView(tex.resource.Get(), &srv_desc, tex.cpu_handle);
+
+    // Store (reusing freed slots) and return
+    u64 tex_idx = 0;
+    if (!free_slots_.empty()) {
+        tex_idx = free_slots_.back();
+        free_slots_.pop_back();
+        textures_[tex_idx] = std::move(tex);
+    } else {
+        tex_idx = textures_.size();
+        textures_.push_back(std::move(tex));
+    }
+    return static_cast<VgTextureID>(tex_idx + 1);
+}
+
+inline void VgRendererDx12::destroy_texture(VgTextureID tex_id) {
+    if (tex_id == VgTextureID::None) return;
+    u64 idx = static_cast<u64>(tex_id) - 1;
+    if (idx >= textures_.size()) return;
+
+    auto& tex = textures_[idx];
+    if (tex.in_use) {
+        // In-flight command lists may still sample it: defer the release.
+        Garbage g;
+        g.frame = frame_counter_;
+        g.resource = std::move(tex.resource);
+        g.heap_index = tex.heap_index;
+        garbage_.push_back(std::move(g));
+        tex = VgDx12Texture{};
+        free_slots_.push_back(static_cast<u32>(idx));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render state setup
+// ---------------------------------------------------------------------------
+
+inline void VgRendererDx12::setup_render_state(const VgDrawData& dd, VgDx12FrameResources* fr) {
+    // Projection matrix (orthographic)
+    f32 L = dd.display_pos.x;
+    f32 R = dd.display_pos.x + dd.display_size.x;
+    f32 T = dd.display_pos.y;
+    f32 B = dd.display_pos.y + dd.display_size.y;
+    f32 mvp[4][4] = {
+        { 2.0f/(R-L),    0.0f,          0.0f, 0.0f },
+        { 0.0f,          2.0f/(T-B),    0.0f, 0.0f },
+        { 0.0f,          0.0f,          0.5f, 0.0f },
+        { (R+L)/(L-R),   (T+B)/(B-T),  0.5f, 1.0f },
+    };
+
+    // Set descriptor heap
+    ID3D12DescriptorHeap* heaps[] = {srv_heap_.Get()};
+    cmd_list->SetDescriptorHeaps(1, heaps);
+
+    cmd_list->SetPipelineState(pipeline_state_.Get());
+    cmd_list->SetGraphicsRootSignature(root_signature_.Get());
+    cmd_list->SetGraphicsRoot32BitConstants(0, 16, mvp, 0);
+
+    // Bind vertex/index buffers
+    D3D12_VERTEX_BUFFER_VIEW vbv = {};
+    vbv.BufferLocation = fr->vtx_buffer->GetGPUVirtualAddress();
+    vbv.SizeInBytes    = static_cast<UINT>(fr->vtx_buffer_size) * static_cast<UINT>(sizeof(VgDrawVert));
+    vbv.StrideInBytes  = sizeof(VgDrawVert);
+    cmd_list->IASetVertexBuffers(0, 1, &vbv);
+
+    D3D12_INDEX_BUFFER_VIEW ibv = {};
+    ibv.BufferLocation = fr->idx_buffer->GetGPUVirtualAddress();
+    ibv.SizeInBytes    = static_cast<UINT>(fr->idx_buffer_size) * static_cast<UINT>(sizeof(VgDrawIdx));
+    ibv.Format         = sizeof(VgDrawIdx) == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+    cmd_list->IASetIndexBuffer(&ibv);
+
+    cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // Blend factor
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    cmd_list->OMSetBlendFactor(blend_factor);
+
+    // Viewport
+    D3D12_VIEWPORT vp = {};
+    vp.Width    = dd.display_size.x * dd.framebuffer_scale.x;
+    vp.Height   = dd.display_size.y * dd.framebuffer_scale.y;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    cmd_list->RSSetViewports(1, &vp);
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+inline void VgRendererDx12::render_draw_data(const VgDrawData& dd) {
+    if (!cmd_list || !pipeline_state_) return;
+
+    auto& fr = frame_resources_[frame_index_ % num_frames_in_flight];
+
+    // Grow vertex buffer if needed
+    auto vtx_data = dd.get_vtx_data();
+    auto idx_data = dd.get_idx_data();
+    i32 vtx_count = static_cast<i32>(vtx_data.size());
+    i32 idx_count = static_cast<i32>(idx_data.size());
+
+    if (vtx_count == 0 || idx_count == 0) return;
+
+    auto create_upload_buffer = [&](ComPtr<ID3D12Resource>& buf, u64 size) {
+        D3D12_HEAP_PROPERTIES heap_props = {};
+        heap_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width            = size;
+        desc.Height           = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels        = 1;
+        desc.Format           = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        buf.Reset();
+        device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &desc,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                        IID_PPV_ARGS(&buf));
+    };
+
+    if (!fr.vtx_buffer || fr.vtx_buffer_size < vtx_count) {
+        fr.vtx_buffer_size = vtx_count + 5000;
+        create_upload_buffer(fr.vtx_buffer,
+                             static_cast<u64>(fr.vtx_buffer_size) * sizeof(VgDrawVert));
+    }
+    if (!fr.idx_buffer || fr.idx_buffer_size < idx_count) {
+        fr.idx_buffer_size = idx_count + 10000;
+        create_upload_buffer(fr.idx_buffer,
+                             static_cast<u64>(fr.idx_buffer_size) * sizeof(VgDrawIdx));
+    }
+
+    // Upload vertex/index data
+    void* vtx_mapped = nullptr;
+    void* idx_mapped = nullptr;
+    D3D12_RANGE range = {0, 0};
+    if (!fr.vtx_buffer || !fr.idx_buffer) return;   // allocation failed: skip the frame
+    if (FAILED(fr.vtx_buffer->Map(0, &range, &vtx_mapped)) || !vtx_mapped) return;
+    if (FAILED(fr.idx_buffer->Map(0, &range, &idx_mapped)) || !idx_mapped) {
+        fr.vtx_buffer->Unmap(0, nullptr);
+        return;
+    }
+    std::memcpy(vtx_mapped, vtx_data.data(), static_cast<u64>(vtx_count) * sizeof(VgDrawVert));
+    std::memcpy(idx_mapped, idx_data.data(), static_cast<u64>(idx_count) * sizeof(VgDrawIdx));
+    fr.vtx_buffer->Unmap(0, nullptr);
+    fr.idx_buffer->Unmap(0, nullptr);
+
+    // Set pipeline state
+    setup_render_state(dd, &fr);
+
+    // Issue draw commands (indices were rebased into one flat buffer above,
+    // so each list's commands are offset by the indices before it).
+    u32 global_idx_offset = 0;
+    const VgVec2 clip_off = dd.display_pos;
+    const VgVec2 clip_scale = dd.framebuffer_scale;
+    for (const VgDrawList* list : dd.draw_lists) {
+        if (!list) continue;
+        for (const VgDrawCmd& cmd : list->commands()) {
+            if (VgDrawList::is_blur_command(cmd)) {
+                if (const VgBlurRequest* req = list->blur_request(cmd); req && blur_enabled_ && blur_composite_ && target_) {
+                    apply_blur(*req, dd);
+                    setup_render_state(dd, &fr);
+                }
+                continue;
+            }
+            if (cmd.callback) {
+                cmd.callback(cmd, cmd.user_data);
+                setup_render_state(dd, &fr);     // the callback may have changed any state
+                continue;
+            }
+            if (cmd.elem_count == 0) continue;
+            D3D12_RECT scissor;
+            scissor.left   = static_cast<LONG>((cmd.clip_rect.min.x - clip_off.x) * clip_scale.x);
+            scissor.top    = static_cast<LONG>((cmd.clip_rect.min.y - clip_off.y) * clip_scale.y);
+            scissor.right  = static_cast<LONG>((cmd.clip_rect.max.x - clip_off.x) * clip_scale.x);
+            scissor.bottom = static_cast<LONG>((cmd.clip_rect.max.y - clip_off.y) * clip_scale.y);
+            if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) continue;
+            if (static_cast<u64>(cmd.idx_offset) + global_idx_offset + cmd.elem_count > static_cast<u64>(idx_count)) continue;
+            cmd_list->RSSetScissorRects(1, &scissor);
+
+            // Unknown or destroyed ids are skipped, never drawn with a stale binding.
+            const u64 tex_idx = static_cast<u64>(cmd.texture_id);
+            if (tex_idx == 0 || tex_idx > textures_.size() || !textures_[tex_idx - 1].in_use) continue;
+            cmd_list->SetGraphicsRootDescriptorTable(1, textures_[tex_idx - 1].gpu_handle);
+            cmd_list->DrawIndexedInstanced(cmd.elem_count, 1, cmd.idx_offset + global_idx_offset, 0, 0);
+        }
+        global_idx_offset += static_cast<u32>(list->indices().size());
+    }
+
+    frame_index_++;
+    frame_counter_++;
+}
+
+// ---------------------------------------------------------------------------
+// Backdrop blur
+// ---------------------------------------------------------------------------
+
+static const char* g_blur_hlsl = R"(
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VS(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+Texture2D    tex0  : register(t0);
+SamplerState samp0 : register(s0);
+cbuffer Params : register(b0) {
+    float4 g_Step;
+    float4 g_Scale;
+    float4 g_Rect;
+    float4 g_Region;
+    float4 g_Misc;
+    float4 g_Taps[6];
+};
+float4 Fetch(float2 uv) { return tex0.Sample(samp0, min(uv, g_Scale.zw)); }
+float2 Tap(int k) { float4 t = g_Taps[k >> 1]; return (k & 1) ? t.zw : t.xy; }
+float4 PSDown(VSOut i) : SV_TARGET {
+    float2 uv = i.uv * g_Scale.xy, d = g_Step.zw;
+    return 0.25 * (Fetch(uv + float2(-d.x, -d.y)) + Fetch(uv + float2(d.x, -d.y)) +
+                   Fetch(uv + float2(-d.x,  d.y)) + Fetch(uv + float2(d.x,  d.y)));
+}
+float4 PSBlur(VSOut i) : SV_TARGET {
+    float2 uv = i.uv * g_Scale.xy;
+    float4 c = Fetch(uv) * Tap(0).y;
+    int n = (int)g_Misc.z;
+    [unroll] for (int k = 1; k < 12; ++k) {
+        if (k < n) {
+            float2 t = Tap(k);
+            float2 o = g_Step.xy * t.x;
+            c += (Fetch(uv + o) + Fetch(uv - o)) * t.y;
+        }
+    }
+    return c;
+}
+float4 PSComposite(VSOut i) : SV_TARGET {
+    float2 p  = i.pos.xy;
+    float2 uv = (p - g_Region.xy) * g_Region.zw;
+    float3 c  = Fetch(uv).rgb;
+    float  l  = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = saturate(lerp(float3(l, l, l), c, g_Misc.y));
+    float2 halfsz = (g_Rect.zw - g_Rect.xy) * 0.5;
+    float2 centre = (g_Rect.xy + g_Rect.zw) * 0.5;
+    float  r = min(g_Misc.x, min(halfsz.x, halfsz.y));
+    float2 q = abs(p - centre) - (halfsz - r);
+    float  d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    return float4(c, saturate(0.5 - d));
+}
+)";
+
+inline bool VgRendererDx12::create_blur_objects() {
+    destroy_blur_objects();
+    if (!device) return false;
+    ComPtr<ID3DBlob> blobs[4];
+    static const char* const entries[4]  = {"VS", "PSDown", "PSBlur", "PSComposite"};
+    static const char* const profiles[4] = {"vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0"};
+    bool ok = true;
+    for (int i = 0; i < 4 && ok; ++i) {
+        ComPtr<ID3DBlob> errors;
+        ok = SUCCEEDED(D3DCompile(g_blur_hlsl, std::strlen(g_blur_hlsl), "vg_blur", nullptr, nullptr, entries[i],
+                                  profiles[i], D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blobs[i], &errors));
+        if (!ok && errors) debug_log("dx12 blur: %s", static_cast<const char*>(errors->GetBufferPointer()));
+    }
+
+    // Root signature: params as constants at b0, one SRV at t0, a linear clamp sampler.
+    if (ok) {
+        D3D12_DESCRIPTOR_RANGE srv_range = {};
+        srv_range.RangeType          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srv_range.NumDescriptors     = 1;
+        srv_range.BaseShaderRegister = 0;
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = static_cast<UINT>(sizeof(BlurParams) / 4);
+        params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges   = &srv_range;
+        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter           = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.ComparisonFunc   = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.MaxLOD           = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs = {};
+        rs.NumParameters     = 2;
+        rs.pParameters       = params;
+        rs.NumStaticSamplers = 1;
+        rs.pStaticSamplers   = &sampler;
+        rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                   D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                   D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+        ComPtr<ID3DBlob> rs_blob, errors;
+        ok = SUCCEEDED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &errors)) &&
+             SUCCEEDED(device->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                                   IID_PPV_ARGS(&blur_root_)));
+    }
+
+    // Three pipelines on one fullscreen triangle: the reductions write the
+    // RGBA16F intermediates opaquely; the composite blends onto the target.
+    if (ok) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = {};
+        pso.pRootSignature        = blur_root_.Get();
+        pso.VS                    = {blobs[0]->GetBufferPointer(), blobs[0]->GetBufferSize()};
+        pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pso.NumRenderTargets      = 1;
+        pso.SampleDesc.Count      = 1;
+        pso.SampleMask            = 0xFFFFFFFFu;
+        pso.RasterizerState.FillMode        = D3D12_FILL_MODE_SOLID;
+        pso.RasterizerState.CullMode        = D3D12_CULL_MODE_NONE;
+        pso.RasterizerState.DepthClipEnable = TRUE;
+        pso.DepthStencilState.DepthEnable   = FALSE;
+        pso.DepthStencilState.DepthFunc     = D3D12_COMPARISON_FUNC_ALWAYS;
+        pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        pso.PS = {blobs[1]->GetBufferPointer(), blobs[1]->GetBufferSize()};
+        ok = SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&blur_down_)));
+        pso.PS = {blobs[2]->GetBufferPointer(), blobs[2]->GetBufferSize()};
+        ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&blur_blur_)));
+        D3D12_RENDER_TARGET_BLEND_DESC& over = pso.BlendState.RenderTarget[0];
+        over.BlendEnable    = TRUE;
+        over.SrcBlend       = D3D12_BLEND_SRC_ALPHA;
+        over.DestBlend      = D3D12_BLEND_INV_SRC_ALPHA;
+        over.BlendOp        = D3D12_BLEND_OP_ADD;
+        over.SrcBlendAlpha  = D3D12_BLEND_ONE;
+        over.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        over.BlendOpAlpha   = D3D12_BLEND_OP_ADD;
+        pso.RTVFormats[0] = rtv_format;
+        pso.PS = {blobs[3]->GetBufferPointer(), blobs[3]->GetBufferSize()};
+        ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&blur_composite_)));
+    }
+
+    // Two RTV slots, for a and b; RTV descriptors are read at record time.
+    if (ok) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 2;
+        ok = SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&blur_rtv_heap_)));
+        if (ok) {
+            const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            blur_a_.rtv = blur_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+            blur_b_.rtv = blur_a_.rtv;
+            blur_b_.rtv.ptr += inc;
+        }
+    }
+    if (!ok) { destroy_blur_objects(); return false; }
+    return true;
+}
+
+inline void VgRendererDx12::destroy_blur_objects() {
+    drop_blur_tex(blur_source_, false);
+    drop_blur_tex(blur_a_, false);
+    drop_blur_tex(blur_b_, false);
+    blur_a_.rtv = blur_b_.rtv = D3D12_CPU_DESCRIPTOR_HANDLE{};
+    blur_composite_.Reset();
+    blur_blur_.Reset();
+    blur_down_.Reset();
+    blur_root_.Reset();
+    blur_rtv_heap_.Reset();
+}
+
+/// Releases a blur texture and its SRV slot: through the garbage ring while a
+/// command list may still name them, at once when the device is idle.
+inline void VgRendererDx12::drop_blur_tex(BlurTex& t, bool deferred) {
+    if (t.res) {
+        if (deferred) {
+            Garbage g;
+            g.frame = frame_counter_;
+            g.resource = std::move(t.res);
+            g.heap_index = t.heap_index;
+            garbage_.push_back(std::move(g));
+        } else {
+            t.res.Reset();
+            free_descriptor(t.heap_index);
+        }
+    }
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = t.rtv;   // the RTV slot belongs to the heap and stays
+    t = BlurTex{};
+    t.rtv = rtv;
+}
+
+/// Grows `t` to at least w x h. A grown texture gets a new SRV slot too: the
+/// old slot may be named by a command list still in flight.
+inline bool VgRendererDx12::ensure_blur_tex(BlurTex& t, i32 w, i32 h, DXGI_FORMAT resource_format,
+                                            DXGI_FORMAT view_format, bool render_target) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    if (t.res && t.w >= w && t.h >= h && t.format == resource_format) return true;
+    const i32 nw = (t.format == resource_format && t.w > w) ? t.w : w;
+    const i32 nh = (t.format == resource_format && t.h > h) ? t.h : h;
+    drop_blur_tex(t, true);
+
+    const u32 slot = alloc_descriptor();
+    if (slot == 0) return false;                       // heap exhausted: no blur this time
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width            = static_cast<UINT64>(nw);
+    desc.Height           = static_cast<UINT>(nh);
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels        = 1;
+    desc.Format           = resource_format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags            = render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_RESOURCE_STATES initial = render_target ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                                        : D3D12_RESOURCE_STATE_COPY_DEST;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, nullptr, IID_PPV_ARGS(&t.res)))) {
+        t.res.Reset();
+        free_descriptor(slot);
+        return false;
+    }
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(slot) * inc;
+    t.srv_gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    t.srv_gpu.ptr += static_cast<UINT64>(slot) * inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format                  = view_format;
+    srv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels     = 1;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    device->CreateShaderResourceView(t.res.Get(), &srv, cpu);
+    if (render_target) device->CreateRenderTargetView(t.res.Get(), nullptr, t.rtv);
+    t.heap_index = slot;
+    t.state = initial;
+    t.format = resource_format;
+    t.w = nw;
+    t.h = nh;
+    return true;
+}
+
+inline void VgRendererDx12::barrier(ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource   = res;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter  = after;
+    cmd_list->ResourceBarrier(1, &b);
+}
+
+inline void VgRendererDx12::blur_transition(BlurTex& t, D3D12_RESOURCE_STATES to) {
+    if (t.state == to) return;
+    barrier(t.res.Get(), t.state, to);
+    t.state = to;
+}
+
+inline void VgRendererDx12::blur_pass(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                                      D3D12_GPU_DESCRIPTOR_HANDLE src, f32 vw, f32 vh, const D3D12_RECT& scissor,
+                                      const BlurParams& p) {
+    cmd_list->SetPipelineState(pso);
+    cmd_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp = {};
+    vp.Width    = vw;
+    vp.Height   = vh;
+    vp.MaxDepth = 1.0f;
+    cmd_list->RSSetViewports(1, &vp);
+    cmd_list->RSSetScissorRects(1, &scissor);
+    cmd_list->SetGraphicsRoot32BitConstants(0, static_cast<UINT>(sizeof(p) / 4), &p, 0);
+    cmd_list->SetGraphicsRootDescriptorTable(1, src);
+    cmd_list->DrawInstanced(3, 1, 0, 0);
+}
+
+/// A swap-chain buffer is often typeless and viewed through the RTV format;
+/// a copy of it keeps the typeless format, so its SRV needs the typed one.
+inline DXGI_FORMAT vg_dx12_blur_view_format(DXGI_FORMAT resource, DXGI_FORMAT rtv) {
+    switch (resource) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        return rtv;
+    default:
+        return resource;
+    }
+}
+
+inline void VgRendererDx12::apply_blur(const VgBlurRequest& req, const VgDrawData& dd) {
+    const D3D12_RESOURCE_DESC td = target_->GetDesc();
+    if (td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || td.SampleDesc.Count != 1) return;
+    const i32 fb_w = static_cast<i32>(td.Width), fb_h = static_cast<i32>(td.Height);
+    blur::Pass pass{};
+    blur::Region rg{};
+    if (!blur::make_pass(req, dd.display_pos, dd.framebuffer_scale, fb_w, fb_h, &pass)) return;
+    if (!blur::region_for(pass.x0, pass.y0, pass.x1, pass.y1, blur::margin(pass.sigma), fb_w, fb_h, &rg)) return;
+    D3D12_RECT clip = {};
+    clip.left   = static_cast<LONG>(std::max(pass.cx0, std::floor(pass.x0)));
+    clip.top    = static_cast<LONG>(std::max(pass.cy0, std::floor(pass.y0)));
+    clip.right  = static_cast<LONG>(std::min(pass.cx1, std::ceil(pass.x1)));
+    clip.bottom = static_cast<LONG>(std::min(pass.cy1, std::ceil(pass.y1)));
+    if (clip.right <= clip.left || clip.bottom <= clip.top) return;
+
+    const DXGI_FORMAT view_format = vg_dx12_blur_view_format(td.Format, rtv_format);
+    const i32 rw = rg.x1 - rg.x0, rh = rg.y1 - rg.y0;
+    const i32 f = blur::downsample(pass.sigma);
+    const i32 dw = (rw + f - 1) / f, dh = (rh + f - 1) / f;
+    if (!ensure_blur_tex(blur_source_, rw, rh, td.Format, view_format, false) ||
+        !ensure_blur_tex(blur_a_, dw, dh, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
+        !ensure_blur_tex(blur_b_, dw, dh, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+        return;   // nothing recorded yet: the target is as we found it
+
+    // Copy the region out.
+    barrier(target_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    blur_transition(blur_source_, D3D12_RESOURCE_STATE_COPY_DEST);
+    {
+        D3D12_TEXTURE_COPY_LOCATION from = {};
+        from.pResource        = target_;
+        from.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION to = {};
+        to.pResource          = blur_source_.res.Get();
+        to.Type               = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.SubresourceIndex   = 0;
+        const D3D12_BOX box = {static_cast<UINT>(rg.x0), static_cast<UINT>(rg.y0), 0,
+                               static_cast<UINT>(rg.x1), static_cast<UINT>(rg.y1), 1};
+        cmd_list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    }
+    barrier(target_, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    blur_transition(blur_source_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    cmd_list->SetGraphicsRootSignature(blur_root_.Get());
+    ID3D12DescriptorHeap* heaps[] = {srv_heap_.Get()};
+    cmd_list->SetDescriptorHeaps(1, heaps);
+    cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const blur::Kernel k = blur::make_kernel(pass.sigma / static_cast<f32>(f));
+    BlurParams p{};
+    p.misc[0] = pass.rounding;
+    p.misc[1] = pass.saturation;
+    p.misc[2] = static_cast<f32>(k.taps);
+    for (i32 i = 0; i < k.taps; ++i) {
+        p.taps[i >> 1][(i & 1) * 2 + 0] = k.offsets[i];
+        p.taps[i >> 1][(i & 1) * 2 + 1] = k.weights[i];
+    }
+    const D3D12_RECT low = {0, 0, dw, dh};
+    const f32 ff = static_cast<f32>(f);
+    const f32 sw = static_cast<f32>(blur_source_.w), sh = static_cast<f32>(blur_source_.h);
+    const f32 aw = static_cast<f32>(blur_a_.w), ah = static_cast<f32>(blur_a_.h);
+
+    // Down: region -> a at 1/f; each texel averages its f x f block.
+    p.step[2] = f > 1 ? ff * 0.25f / sw : 0.0f;
+    p.step[3] = f > 1 ? ff * 0.25f / sh : 0.0f;
+    p.scale[0] = ff * static_cast<f32>(dw) / sw;
+    p.scale[1] = ff * static_cast<f32>(dh) / sh;
+    p.scale[2] = (static_cast<f32>(rw) - 0.5f) / sw;
+    p.scale[3] = (static_cast<f32>(rh) - 0.5f) / sh;
+    blur_transition(blur_a_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    blur_pass(blur_down_.Get(), blur_a_.rtv, blur_source_.srv_gpu, static_cast<f32>(dw), static_cast<f32>(dh), low, p);
+
+    // Blur: a -> b across, b -> a down.
+    p.step[2] = p.step[3] = 0.0f;
+    p.scale[0] = static_cast<f32>(dw) / aw;
+    p.scale[1] = static_cast<f32>(dh) / ah;
+    p.scale[2] = (static_cast<f32>(dw) - 0.5f) / aw;
+    p.scale[3] = (static_cast<f32>(dh) - 0.5f) / ah;
+    p.step[0] = 1.0f / aw;
+    p.step[1] = 0.0f;
+    blur_transition(blur_a_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    blur_transition(blur_b_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    blur_pass(blur_blur_.Get(), blur_b_.rtv, blur_a_.srv_gpu, static_cast<f32>(dw), static_cast<f32>(dh), low, p);
+    p.step[0] = 0.0f;
+    p.step[1] = 1.0f / ah;
+    blur_transition(blur_b_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    blur_transition(blur_a_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    blur_pass(blur_blur_.Get(), blur_a_.rtv, blur_b_.srv_gpu, static_cast<f32>(dw), static_cast<f32>(dh), low, p);
+    blur_transition(blur_a_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    // Composite a inside the panel's rounded rectangle, on the original target.
+    p.rect[0] = pass.x0; p.rect[1] = pass.y0; p.rect[2] = pass.x1; p.rect[3] = pass.y1;
+    p.region[0] = static_cast<f32>(rg.x0);
+    p.region[1] = static_cast<f32>(rg.y0);
+    p.region[2] = 1.0f / (ff * aw);
+    p.region[3] = 1.0f / (ff * ah);
+    blur_pass(blur_composite_.Get(), target_rtv_, blur_a_.srv_gpu, static_cast<f32>(fb_w), static_cast<f32>(fb_h), clip, p);
+
+    // Put the application's binding back, depth included when it named one.
+    cmd_list->OMSetRenderTargets(1, &target_rtv_, FALSE, has_target_dsv_ ? &target_dsv_ : nullptr);
+}
+
+// Static assertion that VgRendererDx12 satisfies the concept
+static_assert(VgRendererConcept<VgRendererDx12>,
+              "VgRendererDx12 must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // _WIN32

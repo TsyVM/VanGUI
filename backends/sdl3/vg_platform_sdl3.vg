@@ -1,0 +1,607 @@
+// =============================================================================
+// VanGUI 2.0 — SDL3 Platform Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Satisfies VgPlatformConcept. Header-style single-file backend: include this
+// file in one translation unit (or link vangui_backend_sdl3).
+//
+//   vg::VgPlatformSDL3 platform;
+//   platform.window = my_sdl_window;           // you own the SDL_Window
+//   platform.init();
+//   bool running = true;
+//   while (running) {
+//       platform.new_frame();
+//       auto events = platform.poll_events();   // or call process_event() from your own loop
+//       for (auto& e : events) running &= e.type != vg::VgEventType::Quit;
+//       vg::set_display_size(platform.get_display_size());
+//       vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+//       vg::feed_events(events);
+//       vg::new_frame(); ... vg::render();
+//       platform.set_cursor(vg::get_mouse_cursor());
+//   }
+//
+// Controllers: initialise SDL with SDL_INIT_GAMEPAD; the first gamepad that
+// is connected drives VanGUI's controller (buttons, sticks, triggers, hot-plug)
+// and vg::gamepad_rumble() requests are forwarded to it.
+//
+// Audio: VgAudioDeviceSDL3 (below) plays the VanGUI mixer through an SDL
+// audio stream (initialise SDL with SDL_INIT_AUDIO).
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_platform.h"
+
+#if defined(VG_HAS_SDL3) || defined(VG_BACKEND_SDL3)
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vg {
+
+class VgPlatformSDL3 {
+public:
+    /// The window to drive. Must be set before init().
+    SDL_Window* window = nullptr;
+
+    // -- VgPlatformConcept --
+    bool init() {
+        if (!window) return false;
+        for (usize i = 0; i < cursors_.size(); ++i)
+            cursors_[i] = SDL_CreateSystemCursor(map_cursor(static_cast<VgMouseCursor>(i)));
+        tick_base_ = SDL_GetPerformanceCounter();
+        tick_freq_ = SDL_GetPerformanceFrequency();
+        return true;
+    }
+    void shutdown() {
+        if (viewports_installed_ && get_current_context() && get_platform_io().platform_user_data == this) {
+            destroy_platform_windows();
+            get_platform_io().platform_user_data = nullptr;
+            get_platform_io().platform_create_window = nullptr;
+            get_platform_io().platform_destroy_window = nullptr;
+        }
+        viewports_installed_ = false;
+        for (SDL_Cursor*& c : cursors_) if (c) { SDL_DestroyCursor(c); c = nullptr; }
+        if (gamepad_) { SDL_CloseGamepad(gamepad_); gamepad_ = nullptr; }
+        if (window) SDL_StopTextInput(window);
+    }
+    void new_frame() {
+        events_.clear();
+        update_rumble();
+        // Navigation asked to move the OS cursor (VgConfig::nav_move_set_mouse_pos).
+        if (get_current_context() && want_set_mouse_pos() && window) {
+            const VgVec2 p = get_mouse_pos();
+            SDL_WarpMouseInWindow(window, p.x, p.y);
+        }
+        if (get_current_context())   // what this backend provides
+            get_config().backend_flags = get_config().backend_flags | VgBackendFlags::HasMouseCursors | VgBackendFlags::HasGamepad | VgBackendFlags::HasSetMousePos;
+    }
+
+    /// Pump SDL's queue. Apps with their own SDL_PollEvent loop call process_event() instead.
+    std::span<const VgEvent> poll_events() {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) process_event(ev);
+        return events_;
+    }
+
+    /// Translate one SDL event (returns true if VanGUI used it).
+    bool process_event(const SDL_Event& ev) {
+        // Secondary viewport windows: OS-side move/resize/close become requests;
+        // mouse positions are translated into main-window coordinates.
+        if (viewports_installed_ && ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) {
+            if (VgViewport* vp = secondary_viewport(ev.window.windowID)) {
+                switch (ev.type) {
+                case SDL_EVENT_WINDOW_MOVED:           vp->platform_request_move = true; return true;
+                case SDL_EVENT_WINDOW_RESIZED:         vp->platform_request_resize = true; return true;
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED: vp->platform_request_close = true; return true;
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE:     return true;   // moving between our windows is not leaving
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                case SDL_EVENT_WINDOW_FOCUS_LOST:      return true;
+                default:                               return false;
+                }
+            }
+        }
+        switch (ev.type) {
+        case SDL_EVENT_MOUSE_MOTION: {
+            const VgVec2 o = window_offset(ev.motion.windowID);
+            events_.push_back(VgEvent::make_mouse_move(ev.motion.x + o.x, ev.motion.y + o.y));
+            return true;
+        }
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP: {
+            VgMouseButton b = VgMouseButton::Left;
+            switch (ev.button.button) {
+                case SDL_BUTTON_LEFT:   b = VgMouseButton::Left;   break;
+                case SDL_BUTTON_RIGHT:  b = VgMouseButton::Right;  break;
+                case SDL_BUTTON_MIDDLE: b = VgMouseButton::Middle; break;
+                case SDL_BUTTON_X1:     b = VgMouseButton::X1;     break;
+                case SDL_BUTTON_X2:     b = VgMouseButton::X2;     break;
+                default: return false;
+            }
+            const VgVec2 o = window_offset(ev.button.windowID);
+            events_.push_back(VgEvent::make_mouse_move(ev.button.x + o.x, ev.button.y + o.y));
+            events_.push_back(VgEvent::make_mouse_button(b, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN));
+            return true;
+        }
+        case SDL_EVENT_MOUSE_WHEEL: {
+            // SDL: +x scrolls right; VanGUI (like 1.x): +x scrolls left.
+            // (The OS "natural scrolling" setting is already applied by SDL.)
+            events_.push_back(VgEvent::make_mouse_wheel(-ev.wheel.x, ev.wheel.y));
+            return true;
+        }
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            events_.push_back(VgEvent::make_mouse_move(-3.4e38f, -3.4e38f));
+            return true;
+        case SDL_EVENT_GAMEPAD_ADDED:
+            if (!gamepad_) {
+                gamepad_ = SDL_OpenGamepad(ev.gdevice.which);
+                if (gamepad_) {
+                    gamepad_id_ = ev.gdevice.which;
+                    events_.push_back(VgEvent::make_gamepad_connected(true, static_cast<i32>(gamepad_id_)));
+                }
+            }
+            return true;
+        case SDL_EVENT_GAMEPAD_REMOVED:
+            if (gamepad_ && ev.gdevice.which == gamepad_id_) {
+                SDL_CloseGamepad(gamepad_);
+                gamepad_ = nullptr;
+                gamepad_id_ = 0;
+                rumble_low_ = rumble_high_ = 0.0f;
+                events_.push_back(VgEvent::make_gamepad_connected(false));
+            }
+            return true;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+            if (!gamepad_ || ev.gbutton.which != gamepad_id_) return false;
+            const VgGamepadButton b = map_pad_button(ev.gbutton.button);
+            if (b == VgGamepadButton::COUNT) return false;
+            events_.push_back(VgEvent::make_gamepad_button(b, ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN));
+            return true;
+        }
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+            if (!gamepad_ || ev.gaxis.which != gamepad_id_) return false;
+            const VgGamepadAxis a = map_pad_axis(ev.gaxis.axis);
+            if (a == VgGamepadAxis::COUNT) return false;
+            // Sticks -32768..32767 (+y down, like VanGUI); triggers 0..32767.
+            const f32 v = std::clamp(static_cast<f32>(ev.gaxis.value) / 32767.0f, -1.0f, 1.0f);
+            events_.push_back(VgEvent::make_gamepad_axis(a, v));
+            return true;
+        }
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP: {
+            if (ev.key.repeat) return true;                     // VanGUI generates its own repeat
+            const VgKey k = map_key(ev.key.key);
+            if (k == VgKey::None) return false;
+            events_.push_back(VgEvent::make_key(k, ev.type == SDL_EVENT_KEY_DOWN, map_mods(ev.key.mod)));
+            return true;
+        }
+        case SDL_EVENT_TEXT_INPUT:
+            push_utf8(ev.text.text);
+            return true;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: events_.push_back(VgEvent::make_focus(true));  return true;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:   events_.push_back(VgEvent::make_focus(false)); return true;
+        case SDL_EVENT_WINDOW_RESIZED:
+            events_.push_back(VgEvent::make_resize(static_cast<f32>(ev.window.data1), static_cast<f32>(ev.window.data2)));
+            return true;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED: { VgEvent e; e.type = VgEventType::WindowClose; events_.push_back(e); return true; }
+        case SDL_EVENT_QUIT:                  { VgEvent e; e.type = VgEventType::Quit;        events_.push_back(e); return true; }
+        default: return false;
+        }
+    }
+
+    VgVec2 get_display_size() {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(window, &w, &h);
+        return {static_cast<f32>(w), static_cast<f32>(h)};
+    }
+    VgVec2 get_framebuffer_scale() {
+        int pw = 0, ph = 0, w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window, &pw, &ph);
+        SDL_GetWindowSize(window, &w, &h);
+        return {w > 0 ? static_cast<f32>(pw) / static_cast<f32>(w) : 1.0f, h > 0 ? static_cast<f32>(ph) / static_cast<f32>(h) : 1.0f};
+    }
+    f64 get_time_seconds() {
+        return static_cast<f64>(SDL_GetPerformanceCounter() - tick_base_) / static_cast<f64>(tick_freq_ ? tick_freq_ : 1);
+    }
+
+    void set_cursor(VgMouseCursor cursor) {
+        if (!backend_may_change_cursor()) return;      // VgConfigFlags::NoMouseCursorChange
+        if (cursor == current_cursor_) return;
+        current_cursor_ = cursor;
+        if (cursor == VgMouseCursor::None) { SDL_HideCursor(); return; }
+        SDL_ShowCursor();
+        const auto i = static_cast<usize>(cursor);
+        if (i < cursors_.size() && cursors_[i]) SDL_SetCursor(cursors_[i]);
+    }
+    /// Start/stop OS text input (IME, on-screen keyboards) when VanGUI wants text.
+    void update_text_input(bool want_text) {
+        if (want_text == text_input_on_) return;
+        text_input_on_ = want_text;
+        if (want_text) SDL_StartTextInput(window); else SDL_StopTextInput(window);
+    }
+    void set_clipboard_text(std::string_view text) {
+        clipboard_.assign(text);
+        SDL_SetClipboardText(clipboard_.c_str());
+    }
+    std::string_view get_clipboard_text() {
+        char* s = SDL_GetClipboardText();
+        clipboard_ = s ? s : "";
+        SDL_free(s);
+        return clipboard_;
+    }
+
+    /// Forwards vg::gamepad_rumble() requests to the open gamepad (new_frame()
+    /// calls this; call it yourself after vg::new_frame() for lower latency).
+    void update_rumble() {
+        if (!gamepad_ || !get_current_context()) return;
+        const VgGamepadState& gp = gamepad_state();
+        if (gp.rumble_low == rumble_low_ && gp.rumble_high == rumble_high_) return;
+        rumble_low_ = gp.rumble_low;
+        rumble_high_ = gp.rumble_high;
+        const u32 ms = static_cast<u32>(std::clamp(gp.rumble_time, 0.0f, 10.0f) * 1000.0f);
+        (void)SDL_RumbleGamepad(gamepad_, static_cast<Uint16>(std::clamp(rumble_low_, 0.0f, 1.0f) * 65535.0f),
+                                static_cast<Uint16>(std::clamp(rumble_high_, 0.0f, 1.0f) * 65535.0f), ms);
+    }
+
+    // -- Multi-viewport -------------------------------------------------------
+    /// Installs the platform callbacks so windows dragged out of the main
+    /// window become SDL windows. With an OpenGL main window (SDL_WINDOW_OPENGL,
+    /// its context current), each viewport gets a GL context sharing objects
+    /// with it; pair with VgRendererOpenGL3::install_viewport_callbacks().
+    /// Then vg::enable_viewports(true), and each frame after rendering:
+    ///   vg::update_platform_windows(); vg::render_platform_windows_default();
+    void install_viewport_callbacks() {
+        if (!window || !get_current_context()) return;
+        VgPlatformIO& io = get_platform_io();
+        io.platform_user_data = this;
+        gl_main_ = (SDL_GetWindowFlags(window) & SDL_WINDOW_OPENGL) ? SDL_GL_GetCurrentContext() : nullptr;
+        io.platform_create_window = &VgPlatformSDL3::vp_create;
+        io.platform_destroy_window = &VgPlatformSDL3::vp_destroy;
+        io.platform_show_window = [](VgViewport* vp) { if (SDL_Window* w = win(vp)) SDL_ShowWindow(w); };
+        io.platform_set_window_pos = &VgPlatformSDL3::vp_set_pos;
+        io.platform_get_window_pos = &VgPlatformSDL3::vp_get_pos;
+        io.platform_set_window_size = [](VgViewport* vp, VgVec2 sz) {
+            if (SDL_Window* w = win(vp)) SDL_SetWindowSize(w, static_cast<int>(sz.x), static_cast<int>(sz.y));
+        };
+        io.platform_get_window_size = [](VgViewport* vp) -> VgVec2 {
+            int w = 0, h = 0;
+            if (SDL_Window* sw = win(vp)) SDL_GetWindowSize(sw, &w, &h);
+            return {static_cast<f32>(w), static_cast<f32>(h)};
+        };
+        io.platform_set_window_focus = [](VgViewport* vp) { if (SDL_Window* w = win(vp)) { SDL_RaiseWindow(w); } };
+        io.platform_get_window_focus = [](VgViewport* vp) { SDL_Window* w = win(vp); return w && (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0; };
+        io.platform_get_window_minimized = [](VgViewport* vp) { SDL_Window* w = win(vp); return w && (SDL_GetWindowFlags(w) & SDL_WINDOW_MINIMIZED) != 0; };
+        io.platform_set_window_title = [](VgViewport* vp, const char* t) { if (SDL_Window* w = win(vp); w && t) SDL_SetWindowTitle(w, t); };
+        io.platform_set_window_alpha = [](VgViewport* vp, f32 a) { if (SDL_Window* w = win(vp)) SDL_SetWindowOpacity(w, std::clamp(a, 0.0f, 1.0f)); };
+        io.platform_update_window = [](VgViewport* vp) {
+            if (SDL_Window* w = win(vp)) {
+                SDL_SetWindowAlwaysOnTop(w, has_flag(vp->flags, VgViewportFlags::TopMost));
+                SDL_SetWindowBordered(w, !has_flag(vp->flags, VgViewportFlags::NoDecoration));
+            }
+        };
+        io.platform_get_window_dpi_scale = [](VgViewport* vp) { SDL_Window* w = win(vp); return w ? SDL_GetWindowDisplayScale(w) : 1.0f; };
+        if (gl_main_) {
+            io.platform_render_window = [](VgViewport* vp, void*) {
+                ViewportData* d = vd(vp);
+                if (d && d->gl) SDL_GL_MakeCurrent(d->window, d->gl);
+            };
+            io.platform_swap_buffers = [](VgViewport* vp, void*) {
+                ViewportData* d = vd(vp);
+                if (d && d->gl) { SDL_GL_MakeCurrent(d->window, d->gl); SDL_GL_SwapWindow(d->window); }
+                if (VgPlatformSDL3* owner = self_from_io(); owner && owner->gl_main_) SDL_GL_MakeCurrent(owner->window, owner->gl_main_);
+            };
+        }
+        VgViewport* main = get_main_viewport();
+        main->platform_handle = window;
+        viewports_installed_ = true;
+        update_monitors();
+    }
+
+    /// Refreshes VgPlatformIO::monitors (relative to the main window's client origin).
+    void update_monitors() {
+        if (!window || !get_current_context()) return;
+        int ox = 0, oy = 0;
+        SDL_GetWindowPosition(window, &ox, &oy);
+        std::vector<VgPlatformMonitor>& list = get_platform_io().monitors;
+        list.clear();
+        int count = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&count);
+        for (int i = 0; ids && i < count && i < 32; ++i) {
+            SDL_Rect b{}, wk{};
+            if (!SDL_GetDisplayBounds(ids[i], &b)) continue;
+            if (!SDL_GetDisplayUsableBounds(ids[i], &wk)) wk = b;
+            VgPlatformMonitor m;
+            m.main_pos = {static_cast<f32>(b.x - ox), static_cast<f32>(b.y - oy)};
+            m.main_size = {static_cast<f32>(b.w), static_cast<f32>(b.h)};
+            m.work_pos = {static_cast<f32>(wk.x - ox), static_cast<f32>(wk.y - oy)};
+            m.work_size = {static_cast<f32>(wk.w), static_cast<f32>(wk.h)};
+            const f32 sc = SDL_GetDisplayContentScale(ids[i]);
+            m.dpi_scale = sc > 0.0f ? sc : 1.0f;
+            list.push_back(m);
+        }
+        SDL_free(ids);
+    }
+
+private:
+    struct ViewportData {
+        SDL_Window*   window = nullptr;
+        SDL_GLContext gl = nullptr;
+    };
+    bool          viewports_installed_ = false;
+    SDL_GLContext gl_main_ = nullptr;
+
+    static VgPlatformSDL3* self_from_io() {
+        return get_current_context() ? static_cast<VgPlatformSDL3*>(get_platform_io().platform_user_data) : nullptr;
+    }
+    static ViewportData* vd(VgViewport* vp) { return vp ? static_cast<ViewportData*>(vp->platform_user_data) : nullptr; }
+    static SDL_Window* win(VgViewport* vp) { ViewportData* d = vd(vp); return d ? d->window : nullptr; }
+
+    /// The viewport of a secondary window (nullptr for the main window / unknown).
+    VgViewport* secondary_viewport(SDL_WindowID id) const {
+        if (!get_current_context()) return nullptr;
+        SDL_Window* w = SDL_GetWindowFromID(id);
+        if (!w || w == window) return nullptr;
+        return find_viewport_by_platform_handle(w);
+    }
+
+    /// Offset from a window's client origin to the main window's.
+    VgVec2 window_offset(SDL_WindowID id) const {
+        if (!viewports_installed_) return {};
+        SDL_Window* w = SDL_GetWindowFromID(id);
+        if (!w || w == window) return {};
+        int x = 0, y = 0, mx = 0, my = 0;
+        SDL_GetWindowPosition(w, &x, &y);
+        SDL_GetWindowPosition(window, &mx, &my);
+        return {static_cast<f32>(x - mx), static_cast<f32>(y - my)};
+    }
+
+    static void vp_create(VgViewport* vp) {
+        VgPlatformSDL3* owner = self_from_io();
+        if (!owner || !vp) return;
+        SDL_WindowFlags flags = SDL_WINDOW_HIDDEN;
+        if (owner->gl_main_) flags |= SDL_WINDOW_OPENGL;
+        if (has_flag(vp->flags, VgViewportFlags::NoDecoration)) flags |= SDL_WINDOW_BORDERLESS;
+        else flags |= SDL_WINDOW_RESIZABLE;
+        if (has_flag(vp->flags, VgViewportFlags::NoTaskBarIcon)) flags |= SDL_WINDOW_UTILITY;
+        if (has_flag(vp->flags, VgViewportFlags::TopMost)) flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+        auto* d = new ViewportData();
+        if (owner->gl_main_) {
+            SDL_GL_MakeCurrent(owner->window, owner->gl_main_);
+            SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+        }
+        d->window = SDL_CreateWindow("No Title Yet", static_cast<int>(std::max(vp->size.x, 1.0f)),
+                                     static_cast<int>(std::max(vp->size.y, 1.0f)), flags);
+        if (d->window && owner->gl_main_) {
+            d->gl = SDL_GL_CreateContext(d->window);
+            SDL_GL_SetSwapInterval(0);
+            SDL_GL_MakeCurrent(owner->window, owner->gl_main_);
+        }
+        vp->platform_user_data = d;
+        vp->platform_handle = d->window;
+        if (!d->window) { debug_log("sdl3: SDL_CreateWindow failed for a viewport: %s", SDL_GetError()); return; }
+        vp_set_pos(vp, vp->pos);
+    }
+
+    static void vp_destroy(VgViewport* vp) {
+        if (ViewportData* d = vd(vp)) {
+            VgPlatformSDL3* owner = self_from_io();
+            if (d->gl) {
+                if (owner && owner->gl_main_) SDL_GL_MakeCurrent(owner->window, owner->gl_main_);
+                SDL_GL_DestroyContext(d->gl);
+            }
+            if (d->window) SDL_DestroyWindow(d->window);
+            delete d;
+        }
+        vp->platform_user_data = nullptr;
+        vp->platform_handle = nullptr;
+    }
+
+    static void vp_set_pos(VgViewport* vp, VgVec2 pos) {
+        VgPlatformSDL3* owner = self_from_io();
+        SDL_Window* w = win(vp);
+        if (!owner || !w) return;
+        int mx = 0, my = 0;
+        SDL_GetWindowPosition(owner->window, &mx, &my);
+        SDL_SetWindowPosition(w, mx + static_cast<int>(pos.x), my + static_cast<int>(pos.y));
+    }
+
+    static VgVec2 vp_get_pos(VgViewport* vp) {
+        VgPlatformSDL3* owner = self_from_io();
+        SDL_Window* w = win(vp);
+        if (!owner || !w) return vp ? vp->pos : VgVec2{};
+        int x = 0, y = 0, mx = 0, my = 0;
+        SDL_GetWindowPosition(w, &x, &y);
+        SDL_GetWindowPosition(owner->window, &mx, &my);
+        return {static_cast<f32>(x - mx), static_cast<f32>(y - my)};
+    }
+
+    std::vector<VgEvent> events_;
+    SDL_Gamepad*  gamepad_ = nullptr;
+    SDL_JoystickID gamepad_id_ = 0;
+    f32 rumble_low_ = 0.0f, rumble_high_ = 0.0f;
+
+    static VgGamepadButton map_pad_button(Uint8 b) noexcept {
+        switch (static_cast<SDL_GamepadButton>(b)) {
+            case SDL_GAMEPAD_BUTTON_SOUTH:          return VgGamepadButton::A;
+            case SDL_GAMEPAD_BUTTON_EAST:           return VgGamepadButton::B;
+            case SDL_GAMEPAD_BUTTON_WEST:           return VgGamepadButton::X;
+            case SDL_GAMEPAD_BUTTON_NORTH:          return VgGamepadButton::Y;
+            case SDL_GAMEPAD_BUTTON_BACK:           return VgGamepadButton::Back;
+            case SDL_GAMEPAD_BUTTON_GUIDE:          return VgGamepadButton::Guide;
+            case SDL_GAMEPAD_BUTTON_START:          return VgGamepadButton::Start;
+            case SDL_GAMEPAD_BUTTON_LEFT_STICK:     return VgGamepadButton::LeftStick;
+            case SDL_GAMEPAD_BUTTON_RIGHT_STICK:    return VgGamepadButton::RightStick;
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:  return VgGamepadButton::LeftShoulder;
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return VgGamepadButton::RightShoulder;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP:        return VgGamepadButton::DPadUp;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN:      return VgGamepadButton::DPadDown;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT:      return VgGamepadButton::DPadLeft;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:     return VgGamepadButton::DPadRight;
+            default:                                return VgGamepadButton::COUNT;
+        }
+    }
+
+    static VgGamepadAxis map_pad_axis(Uint8 a) noexcept {
+        switch (static_cast<SDL_GamepadAxis>(a)) {
+            case SDL_GAMEPAD_AXIS_LEFTX:         return VgGamepadAxis::LeftX;
+            case SDL_GAMEPAD_AXIS_LEFTY:         return VgGamepadAxis::LeftY;
+            case SDL_GAMEPAD_AXIS_RIGHTX:        return VgGamepadAxis::RightX;
+            case SDL_GAMEPAD_AXIS_RIGHTY:        return VgGamepadAxis::RightY;
+            case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:  return VgGamepadAxis::LeftTrigger;
+            case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: return VgGamepadAxis::RightTrigger;
+            default:                             return VgGamepadAxis::COUNT;
+        }
+    }
+    std::array<SDL_Cursor*, static_cast<usize>(VgMouseCursor::Count)> cursors_{};
+    VgMouseCursor current_cursor_ = VgMouseCursor::Arrow;
+    std::string clipboard_;
+    u64 tick_base_ = 0, tick_freq_ = 1;
+    bool text_input_on_ = false;
+
+    void push_utf8(const char* s) {
+        if (!s) return;
+        // Decode UTF-8 into code points (invalid bytes become U+FFFD).
+        const auto* p = reinterpret_cast<const unsigned char*>(s);
+        while (*p) {
+            u32 cp = 0xFFFD; int n = 1;
+            if (*p < 0x80) cp = *p;
+            else if ((*p >> 5) == 0x6 && (p[1] & 0xC0) == 0x80) { cp = ((*p & 0x1Fu) << 6) | (p[1] & 0x3Fu); n = 2; }
+            else if ((*p >> 4) == 0xE && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+                cp = ((*p & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); n = 3; }
+            else if ((*p >> 3) == 0x1E && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+                cp = ((*p & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu); n = 4; }
+            events_.push_back(VgEvent::make_char(cp));
+            p += n;
+        }
+    }
+
+    static VgModFlags map_mods(SDL_Keymod m) noexcept {
+        VgModFlags f = VgModFlags::None;
+        if (m & SDL_KMOD_SHIFT) f |= VgModFlags::Shift;
+        if (m & SDL_KMOD_CTRL)  f |= VgModFlags::Ctrl;
+        if (m & SDL_KMOD_ALT)   f |= VgModFlags::Alt;
+        if (m & SDL_KMOD_GUI)   f |= VgModFlags::Super;
+        return f;
+    }
+
+    static SDL_SystemCursor map_cursor(VgMouseCursor c) noexcept {
+        switch (c) {
+            case VgMouseCursor::TextInput:  return SDL_SYSTEM_CURSOR_TEXT;
+            case VgMouseCursor::ResizeNS:   return SDL_SYSTEM_CURSOR_NS_RESIZE;
+            case VgMouseCursor::ResizeEW:   return SDL_SYSTEM_CURSOR_EW_RESIZE;
+            case VgMouseCursor::ResizeNESW: return SDL_SYSTEM_CURSOR_NESW_RESIZE;
+            case VgMouseCursor::ResizeNWSE: return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+            case VgMouseCursor::Hand:       return SDL_SYSTEM_CURSOR_POINTER;
+            case VgMouseCursor::NotAllowed: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
+            case VgMouseCursor::Move:       return SDL_SYSTEM_CURSOR_MOVE;
+            case VgMouseCursor::Wait:       return SDL_SYSTEM_CURSOR_WAIT;
+            case VgMouseCursor::Progress:   return SDL_SYSTEM_CURSOR_PROGRESS;
+            default:                        return SDL_SYSTEM_CURSOR_DEFAULT;
+        }
+    }
+
+    static VgKey map_key(SDL_Keycode key) noexcept {
+        // SDL3 keycodes for printables are their lowercase ASCII values.
+        if (key >= SDLK_A && key <= SDLK_Z)       return static_cast<VgKey>(static_cast<u32>(VgKey::A) + (key - SDLK_A));
+        if (key >= SDLK_0 && key <= SDLK_9)       return static_cast<VgKey>(static_cast<u32>(VgKey::Num0) + (key - SDLK_0));
+        if (key >= SDLK_F1 && key <= SDLK_F12)    return static_cast<VgKey>(static_cast<u32>(VgKey::F1) + (key - SDLK_F1));
+        if (key >= SDLK_F13 && key <= SDLK_F24)   return static_cast<VgKey>(static_cast<u32>(VgKey::F13) + (key - SDLK_F13));
+        if (key == SDLK_AC_BACK)    return VgKey::AppBack;
+        if (key == SDLK_AC_FORWARD) return VgKey::AppForward;
+        if (key >= SDLK_KP_1 && key <= SDLK_KP_9) return static_cast<VgKey>(static_cast<u32>(VgKey::Kp1) + (key - SDLK_KP_1));
+        switch (key) {
+            case SDLK_SPACE: return VgKey::Space;              case SDLK_APOSTROPHE: return VgKey::Apostrophe;
+            case SDLK_COMMA: return VgKey::Comma;              case SDLK_MINUS: return VgKey::Minus;
+            case SDLK_PERIOD: return VgKey::Period;            case SDLK_SLASH: return VgKey::Slash;
+            case SDLK_SEMICOLON: return VgKey::Semicolon;      case SDLK_EQUALS: return VgKey::Equal;
+            case SDLK_LEFTBRACKET: return VgKey::LeftBracket;  case SDLK_BACKSLASH: return VgKey::Backslash;
+            case SDLK_RIGHTBRACKET: return VgKey::RightBracket; case SDLK_GRAVE: return VgKey::GraveAccent;
+            case SDLK_ESCAPE: return VgKey::Escape;            case SDLK_RETURN: return VgKey::Enter;
+            case SDLK_TAB: return VgKey::Tab;                  case SDLK_BACKSPACE: return VgKey::Backspace;
+            case SDLK_INSERT: return VgKey::Insert;            case SDLK_DELETE: return VgKey::Delete;
+            case SDLK_RIGHT: return VgKey::RightArrow;         case SDLK_LEFT: return VgKey::LeftArrow;
+            case SDLK_DOWN: return VgKey::DownArrow;           case SDLK_UP: return VgKey::UpArrow;
+            case SDLK_PAGEUP: return VgKey::PageUp;            case SDLK_PAGEDOWN: return VgKey::PageDown;
+            case SDLK_HOME: return VgKey::Home;                case SDLK_END: return VgKey::End;
+            case SDLK_CAPSLOCK: return VgKey::CapsLock;        case SDLK_SCROLLLOCK: return VgKey::ScrollLock;
+            case SDLK_NUMLOCKCLEAR: return VgKey::NumLock;     case SDLK_PRINTSCREEN: return VgKey::PrintScreen;
+            case SDLK_PAUSE: return VgKey::Pause;              case SDLK_KP_0: return VgKey::Kp0;
+            case SDLK_KP_PERIOD: return VgKey::KpDecimal;      case SDLK_KP_DIVIDE: return VgKey::KpDivide;
+            case SDLK_KP_MULTIPLY: return VgKey::KpMultiply;   case SDLK_KP_MINUS: return VgKey::KpSubtract;
+            case SDLK_KP_PLUS: return VgKey::KpAdd;            case SDLK_KP_ENTER: return VgKey::KpEnter;
+            case SDLK_KP_EQUALS: return VgKey::KpEqual;
+            case SDLK_LSHIFT: return VgKey::LeftShift;         case SDLK_LCTRL: return VgKey::LeftControl;
+            case SDLK_LALT: return VgKey::LeftAlt;             case SDLK_LGUI: return VgKey::LeftSuper;
+            case SDLK_RSHIFT: return VgKey::RightShift;        case SDLK_RCTRL: return VgKey::RightControl;
+            case SDLK_RALT: return VgKey::RightAlt;            case SDLK_RGUI: return VgKey::RightSuper;
+            case SDLK_APPLICATION: return VgKey::Menu;
+            default: return VgKey::None;
+        }
+    }
+};
+
+static_assert(VgPlatformConcept<VgPlatformSDL3>, "VgPlatformSDL3 must satisfy VgPlatformConcept");
+
+// ---------------------------------------------------------------------------
+// VgAudioDeviceSDL3 — plays the VanGUI mixer through an SDL audio stream.
+// SDL calls the callback on its audio thread; it mixes through the mixer
+// handle, so no current context is needed there.
+// ---------------------------------------------------------------------------
+class VgAudioDeviceSDL3 {
+public:
+    VgAudioDeviceSDL3() = default;
+    VgAudioDeviceSDL3(const VgAudioDeviceSDL3&) = delete;
+    VgAudioDeviceSDL3& operator=(const VgAudioDeviceSDL3&) = delete;
+    ~VgAudioDeviceSDL3() { close(); }
+
+    bool open(VgAudioMixer mixer, u32 sample_rate = 48000, u32 channels = 2) {
+        close();
+        if (!mixer || channels == 0 || channels > 2 || sample_rate < 8000 || sample_rate > 192000) return false;
+        mixer_ = std::move(mixer);
+        channels_ = channels;
+        sample_rate_ = sample_rate;
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_F32;
+        spec.channels = static_cast<int>(channels);
+        spec.freq = static_cast<int>(sample_rate);
+        stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &VgAudioDeviceSDL3::callback, this);
+        if (!stream_) { mixer_.reset(); return false; }
+        return SDL_ResumeAudioStreamDevice(stream_);
+    }
+
+    void close() {
+        if (stream_) { SDL_DestroyAudioStream(stream_); stream_ = nullptr; }   // stops the callback first
+        mixer_.reset();
+    }
+
+    VG_NODISCARD bool is_open() const noexcept { return stream_ != nullptr; }
+
+private:
+    static void SDLCALL callback(void* user, SDL_AudioStream* stream, int additional, int /*total*/) {
+        auto* self = static_cast<VgAudioDeviceSDL3*>(user);
+        if (!self || additional <= 0) return;
+        const usize frame_bytes = sizeof(f32) * self->channels_;
+        usize frames = static_cast<usize>(additional) / frame_bytes;
+        while (frames > 0) {
+            const u32 chunk = static_cast<u32>(std::min<usize>(frames, k_chunk_frames));
+            audio_mix(self->mixer_, self->scratch_, chunk, self->channels_, self->sample_rate_);
+            (void)SDL_PutAudioStreamData(stream, self->scratch_, static_cast<int>(chunk * frame_bytes));
+            frames -= chunk;
+        }
+    }
+
+    static constexpr usize k_chunk_frames = 1024;
+    VgAudioMixer     mixer_;
+    SDL_AudioStream* stream_ = nullptr;
+    u32 channels_ = 2, sample_rate_ = 48000;
+    f32 scratch_[k_chunk_frames * 2]{};
+};
+
+} // namespace vg
+
+#endif // VG_HAS_SDL3 || VG_BACKEND_SDL3

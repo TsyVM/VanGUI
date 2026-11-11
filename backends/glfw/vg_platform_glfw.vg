@@ -1,0 +1,481 @@
+// =============================================================================
+// VanGUI 2.0 — GLFW Platform Backend (GLFW 3.4+)
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Satisfies VgPlatformConcept. Header-style single-file backend: include this
+// file in one translation unit (or link vangui_backend_glfw).
+//
+//   vg::VgPlatformGLFW platform;
+//   platform.window = my_glfw_window;          // you own the GLFWwindow
+//   platform.init();
+//   while (!glfwWindowShouldClose(platform.window)) {
+//       platform.new_frame();
+//       vg::set_display_size(platform.get_display_size());
+//       vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+//       vg::feed_events(platform.poll_events());
+//       vg::new_frame(); ... vg::render();
+//       platform.set_cursor(vg::get_mouse_cursor());
+//   }
+//
+// Callbacks chain to any callbacks you installed before init(), so VanGUI can
+// coexist with your own input handling. One VgPlatformGLFW per GLFWwindow.
+//
+// Controllers: the first joystick with a gamepad mapping drives VanGUI's
+// controller (polled each frame with glfwGetGamepadState; GLFW has no rumble).
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_platform.h"
+
+#if defined(VG_HAS_GLFW) || defined(VG_BACKEND_GLFW)
+
+#ifndef GLFW_INCLUDE_NONE
+#define GLFW_INCLUDE_NONE          // the platform half needs no GL header (and the GL3 renderer brings its own loader)
+#endif
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <array>
+#include <string>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace vg {
+
+class VgPlatformGLFW {
+public:
+    /// The window to drive. Must be set before init().
+    GLFWwindow* window = nullptr;
+    /// false: VanGUI installs no callbacks; forward events yourself with on_*().
+    bool install_callbacks = true;
+
+    // -- VgPlatformConcept --
+    bool init() {
+        if (!window) return false;
+        for (usize i = 0; i < cursors_.size(); ++i)
+            cursors_[i] = glfwCreateStandardCursor(map_cursor(static_cast<VgMouseCursor>(i)));
+        if (install_callbacks) {
+            prev_owner_ = glfwGetWindowUserPointer(window);
+            glfwSetWindowUserPointer(window, this);
+            prev_.button = glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int b, int a, int m) { self(w)->on_mouse_button(b, a, m); });
+            prev_.pos    = glfwSetCursorPosCallback(window, [](GLFWwindow* w, double x, double y) { self(w)->on_cursor_pos(x, y); });
+            prev_.scroll = glfwSetScrollCallback(window, [](GLFWwindow* w, double x, double y) { self(w)->on_scroll(x, y); });
+            prev_.key    = glfwSetKeyCallback(window, [](GLFWwindow* w, int k, int s, int a, int m) { self(w)->on_key(k, s, a, m); });
+            prev_.chr    = glfwSetCharCallback(window, [](GLFWwindow* w, unsigned c) { self(w)->on_char(c); });
+            prev_.focus  = glfwSetWindowFocusCallback(window, [](GLFWwindow* w, int f) { self(w)->on_focus(f); });
+            prev_.size   = glfwSetWindowSizeCallback(window, [](GLFWwindow* w, int x, int y) { self(w)->on_size(x, y); });
+            prev_.enter  = glfwSetCursorEnterCallback(window, [](GLFWwindow* w, int e) { self(w)->on_cursor_enter(e); });
+        }
+        time_base_ = glfwGetTime();
+        return true;
+    }
+
+    void shutdown() {
+        if (get_current_context() && get_platform_io().platform_user_data == this) {
+            destroy_platform_windows();          // they use our callbacks and share our context
+            get_platform_io().platform_user_data = nullptr;
+            get_platform_io().platform_create_window = nullptr;
+            get_platform_io().platform_destroy_window = nullptr;
+        }
+        if (install_callbacks && window) {
+            glfwSetMouseButtonCallback(window, prev_.button);
+            glfwSetCursorPosCallback(window, prev_.pos);
+            glfwSetScrollCallback(window, prev_.scroll);
+            glfwSetKeyCallback(window, prev_.key);
+            glfwSetCharCallback(window, prev_.chr);
+            glfwSetWindowFocusCallback(window, prev_.focus);
+            glfwSetWindowSizeCallback(window, prev_.size);
+            glfwSetCursorEnterCallback(window, prev_.enter);
+            glfwSetWindowUserPointer(window, prev_owner_);
+        }
+        for (GLFWcursor*& c : cursors_) if (c) { glfwDestroyCursor(c); c = nullptr; }
+    }
+
+    void new_frame() {
+        events_.clear();
+        poll_gamepad();
+        // Navigation asked to move the OS cursor (VgConfig::nav_move_set_mouse_pos).
+        if (get_current_context() && want_set_mouse_pos() && window) {
+            const VgVec2 p = get_mouse_pos();
+            glfwSetCursorPos(window, static_cast<double>(p.x), static_cast<double>(p.y));
+        }
+        if (get_current_context())   // what this backend provides
+            get_config().backend_flags = get_config().backend_flags | VgBackendFlags::HasMouseCursors | VgBackendFlags::HasGamepad | VgBackendFlags::HasSetMousePos;
+    }
+
+    std::span<const VgEvent> poll_events() {
+        glfwPollEvents();
+        if (window && glfwWindowShouldClose(window)) { VgEvent e; e.type = VgEventType::WindowClose; events_.push_back(e); }
+        return events_;
+    }
+
+    VgVec2 get_display_size() {
+        int w = 0, h = 0;
+        glfwGetWindowSize(window, &w, &h);
+        return {static_cast<f32>(w), static_cast<f32>(h)};
+    }
+    /// Framebuffer pixels per window unit (2 on a Retina display, 1 on
+    /// Windows/X11 where window coordinates are already pixels).
+    VgVec2 get_framebuffer_scale() {
+        int w = 0, h = 0, fw = 0, fh = 0;
+        glfwGetWindowSize(window, &w, &h);
+        glfwGetFramebufferSize(window, &fw, &fh);
+        return {w > 0 ? static_cast<f32>(fw) / static_cast<f32>(w) : 1.0f,
+                h > 0 ? static_cast<f32>(fh) / static_cast<f32>(h) : 1.0f};
+    }
+    f64 get_time_seconds() { return glfwGetTime() - time_base_; }
+
+    void set_cursor(VgMouseCursor cursor) {
+        if (!backend_may_change_cursor()) return;      // VgConfigFlags::NoMouseCursorChange
+        if (cursor == current_cursor_) return;
+        current_cursor_ = cursor;
+        if (cursor == VgMouseCursor::None) { glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN); return; }
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        const auto i = static_cast<usize>(cursor);
+        glfwSetCursor(window, i < cursors_.size() ? cursors_[i] : nullptr);
+    }
+    void set_clipboard_text(std::string_view text) {
+        clipboard_.assign(text);                      // GLFW needs a NUL-terminated copy
+        glfwSetClipboardString(window, clipboard_.c_str());
+    }
+    std::string_view get_clipboard_text() {
+        const char* s = glfwGetClipboardString(window);
+        return s ? std::string_view{s} : std::string_view{};
+    }
+
+    // -- Event handlers (public so apps with install_callbacks=false can forward) --
+    void on_mouse_button(int button, int action, int mods) {
+        if (prev_.button) prev_.button(window, button, action, mods);
+        if (button < 0 || button > 4 || action == GLFW_REPEAT) return;
+        events_.push_back(VgEvent::make_mouse_button(static_cast<VgMouseButton>(button), action == GLFW_PRESS));
+    }
+    void on_cursor_pos(double x, double y) {
+        if (prev_.pos) prev_.pos(window, x, y);
+        events_.push_back(VgEvent::make_mouse_move(static_cast<f32>(x), static_cast<f32>(y)));
+    }
+    void on_scroll(double x, double y) {
+        if (prev_.scroll) prev_.scroll(window, x, y);
+        // GLFW's +x already means "scroll left", VanGUI's convention.
+        events_.push_back(VgEvent::make_mouse_wheel(static_cast<f32>(x), static_cast<f32>(y)));
+    }
+    void on_key(int key, int scancode, int action, int mods) {
+        if (prev_.key) prev_.key(window, key, scancode, action, mods);
+        if (action == GLFW_REPEAT) return;                     // VanGUI generates its own repeat
+        if (const VgKey k = map_key(key); k != VgKey::None)
+            events_.push_back(VgEvent::make_key(k, action == GLFW_PRESS, map_mods(mods)));
+    }
+    void on_char(unsigned codepoint) {
+        if (prev_.chr) prev_.chr(window, codepoint);
+        events_.push_back(VgEvent::make_char(codepoint));
+    }
+    void on_focus(int focused) {
+        if (prev_.focus) prev_.focus(window, focused);
+        events_.push_back(VgEvent::make_focus(focused != 0));
+    }
+    void on_cursor_enter(int entered) {
+        if (prev_.enter) prev_.enter(window, entered);
+        if (!entered) events_.push_back(VgEvent::make_mouse_move(-3.4e38f, -3.4e38f));
+    }
+    void on_size(int w, int h) {
+        if (prev_.size) prev_.size(window, w, h);
+        events_.push_back(VgEvent::make_resize(static_cast<f32>(w), static_cast<f32>(h)));
+    }
+
+    // -- Multi-viewport -------------------------------------------------------
+    /// Installs the platform callbacks so windows dragged out of the main window
+    /// become GLFW windows sharing the main OpenGL context's objects. Call after
+    /// init() and create_context(); pair with VgRendererOpenGL3::install_viewport_callbacks(),
+    /// then vg::enable_viewports(true). Each frame, after rendering the main window:
+    ///   vg::update_platform_windows(); vg::render_platform_windows_default();
+    /// (the main window's context is current again afterwards).
+    void install_viewport_callbacks() {
+        if (!window || !get_current_context()) return;
+        VgPlatformIO& io = get_platform_io();
+        io.platform_user_data = this;
+        io.platform_create_window = &VgPlatformGLFW::vp_create;
+        io.platform_destroy_window = &VgPlatformGLFW::vp_destroy;
+        io.platform_show_window = [](VgViewport* vp) { if (GLFWwindow* w = win(vp)) glfwShowWindow(w); };
+        io.platform_set_window_pos = &VgPlatformGLFW::vp_set_pos;
+        io.platform_get_window_pos = &VgPlatformGLFW::vp_get_pos;
+        io.platform_set_window_size = [](VgViewport* vp, VgVec2 s) {
+            if (GLFWwindow* w = win(vp)) glfwSetWindowSize(w, static_cast<int>(s.x), static_cast<int>(s.y));
+        };
+        io.platform_get_window_size = [](VgViewport* vp) -> VgVec2 {
+            int w = 0, h = 0;
+            if (GLFWwindow* gw = win(vp)) glfwGetWindowSize(gw, &w, &h);
+            return {static_cast<f32>(w), static_cast<f32>(h)};
+        };
+        io.platform_set_window_focus = [](VgViewport* vp) { if (GLFWwindow* w = win(vp)) glfwFocusWindow(w); };
+        io.platform_get_window_focus = [](VgViewport* vp) { GLFWwindow* w = win(vp); return w && glfwGetWindowAttrib(w, GLFW_FOCUSED) != 0; };
+        io.platform_get_window_minimized = [](VgViewport* vp) { GLFWwindow* w = win(vp); return w && glfwGetWindowAttrib(w, GLFW_ICONIFIED) != 0; };
+        io.platform_set_window_title = [](VgViewport* vp, const char* t) { if (GLFWwindow* w = win(vp); w && t) glfwSetWindowTitle(w, t); };
+        io.platform_set_window_alpha = [](VgViewport* vp, f32 a) { if (GLFWwindow* w = win(vp)) glfwSetWindowOpacity(w, std::clamp(a, 0.0f, 1.0f)); };
+        io.platform_update_window = [](VgViewport* vp) {
+            // Mouse passthrough while dragging, so the window below can receive the drop (GLFW 3.4).
+#if defined(GLFW_MOUSE_PASSTHROUGH)
+            if (GLFWwindow* w = win(vp)) glfwSetWindowAttrib(w, GLFW_MOUSE_PASSTHROUGH, has_flag(vp->flags, VgViewportFlags::NoInputs) ? GLFW_TRUE : GLFW_FALSE);
+#else
+            (void)vp;   // GLFW < 3.4: no passthrough; drops onto the window below need a release first
+#endif
+        };
+        io.platform_render_window = [](VgViewport* vp, void*) { if (GLFWwindow* w = win(vp)) glfwMakeContextCurrent(w); };
+        io.platform_swap_buffers = [](VgViewport* vp, void*) {
+            if (GLFWwindow* w = win(vp)) { glfwMakeContextCurrent(w); glfwSwapBuffers(w); }
+            if (VgPlatformGLFW* owner = self_from_io()) glfwMakeContextCurrent(owner->window);   // back to the main context
+        };
+        VgViewport* main = get_main_viewport();
+        main->platform_handle = window;
+        update_monitors();
+    }
+
+    /// Refreshes VgPlatformIO::monitors (relative to the main window's client origin).
+    void update_monitors() {
+        if (!window || !get_current_context()) return;
+        int ox = 0, oy = 0;
+        glfwGetWindowPos(window, &ox, &oy);
+        std::vector<VgPlatformMonitor>& list = get_platform_io().monitors;
+        list.clear();
+        int count = 0;
+        GLFWmonitor** mons = glfwGetMonitors(&count);
+        for (int i = 0; mons && i < count && i < 32; ++i) {
+            int x = 0, y = 0, wx = 0, wy = 0, ww = 0, wh = 0;
+            glfwGetMonitorPos(mons[i], &x, &y);
+            const GLFWvidmode* mode = glfwGetVideoMode(mons[i]);
+            if (!mode) continue;
+            glfwGetMonitorWorkarea(mons[i], &wx, &wy, &ww, &wh);
+            VgPlatformMonitor m;
+            m.main_pos = {static_cast<f32>(x - ox), static_cast<f32>(y - oy)};
+            m.main_size = {static_cast<f32>(mode->width), static_cast<f32>(mode->height)};
+            if (ww > 0 && wh > 0) {
+                m.work_pos = {static_cast<f32>(wx - ox), static_cast<f32>(wy - oy)};
+                m.work_size = {static_cast<f32>(ww), static_cast<f32>(wh)};
+            } else {
+                m.work_pos = m.main_pos;
+                m.work_size = m.main_size;
+            }
+            float sx = 1.0f, sy = 1.0f;
+            glfwGetMonitorContentScale(mons[i], &sx, &sy);
+            m.dpi_scale = sx;
+            m.platform_handle = mons[i];
+            list.push_back(m);
+        }
+    }
+
+private:
+    static VgPlatformGLFW* self_from_io() {
+        return get_current_context() ? static_cast<VgPlatformGLFW*>(get_platform_io().platform_user_data) : nullptr;
+    }
+    static GLFWwindow* win(VgViewport* vp) { return vp ? static_cast<GLFWwindow*>(vp->platform_handle) : nullptr; }
+
+    static void vp_create(VgViewport* vp) {
+        VgPlatformGLFW* owner = self_from_io();
+        if (!owner || !vp) return;
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+        glfwWindowHint(GLFW_DECORATED, has_flag(vp->flags, VgViewportFlags::NoDecoration) ? GLFW_FALSE : GLFW_TRUE);
+        glfwWindowHint(GLFW_FLOATING, has_flag(vp->flags, VgViewportFlags::TopMost) ? GLFW_TRUE : GLFW_FALSE);
+        GLFWwindow* w = glfwCreateWindow(static_cast<int>(std::max(vp->size.x, 1.0f)), static_cast<int>(std::max(vp->size.y, 1.0f)),
+                                         "No Title Yet", nullptr, owner->window);   // share GL objects with the main context
+        glfwDefaultWindowHints();
+        vp->platform_handle = w;
+        if (!w) { debug_log("glfw: glfwCreateWindow failed for a viewport"); return; }
+        glfwSetWindowUserPointer(w, owner);
+        vp_set_pos(vp, vp->pos);
+        glfwSetMouseButtonCallback(w, [](GLFWwindow* gw, int b, int a, int) {
+            if (b < 0 || b > 4 || a == GLFW_REPEAT) return;
+            self(gw)->events_.push_back(VgEvent::make_mouse_button(static_cast<VgMouseButton>(b), a == GLFW_PRESS));
+        });
+        glfwSetCursorPosCallback(w, [](GLFWwindow* gw, double x, double y) {
+            int ox = 0, oy = 0, mx = 0, my = 0;
+            glfwGetWindowPos(gw, &ox, &oy);
+            glfwGetWindowPos(self(gw)->window, &mx, &my);
+            self(gw)->events_.push_back(VgEvent::make_mouse_move(static_cast<f32>(x + ox - mx), static_cast<f32>(y + oy - my)));
+        });
+        glfwSetScrollCallback(w, [](GLFWwindow* gw, double x, double y) {
+            self(gw)->events_.push_back(VgEvent::make_mouse_wheel(static_cast<f32>(x), static_cast<f32>(y)));
+        });
+        glfwSetKeyCallback(w, [](GLFWwindow* gw, int k, int, int a, int m) {
+            if (a == GLFW_REPEAT) return;
+            if (const VgKey key = map_key(k); key != VgKey::None)
+                self(gw)->events_.push_back(VgEvent::make_key(key, a == GLFW_PRESS, map_mods(m)));
+        });
+        glfwSetCharCallback(w, [](GLFWwindow* gw, unsigned c) { self(gw)->events_.push_back(VgEvent::make_char(c)); });
+        glfwSetWindowPosCallback(w, [](GLFWwindow* gw, int, int) {
+            if (VgViewport* v = find_viewport_by_platform_handle(gw)) v->platform_request_move = true;
+        });
+        glfwSetWindowSizeCallback(w, [](GLFWwindow* gw, int, int) {
+            if (VgViewport* v = find_viewport_by_platform_handle(gw)) v->platform_request_resize = true;
+        });
+        glfwSetWindowCloseCallback(w, [](GLFWwindow* gw) {
+            glfwSetWindowShouldClose(gw, GLFW_FALSE);
+            if (VgViewport* v = find_viewport_by_platform_handle(gw)) v->platform_request_close = true;
+        });
+    }
+
+    static void vp_destroy(VgViewport* vp) {
+        if (GLFWwindow* w = win(vp)) {
+            VgPlatformGLFW* owner = self_from_io();
+            if (glfwGetCurrentContext() == w && owner) glfwMakeContextCurrent(owner->window);
+            glfwDestroyWindow(w);
+        }
+        vp->platform_handle = nullptr;
+    }
+
+    static void vp_set_pos(VgViewport* vp, VgVec2 pos) {
+        VgPlatformGLFW* owner = self_from_io();
+        GLFWwindow* w = win(vp);
+        if (!owner || !w) return;
+        int mx = 0, my = 0;
+        glfwGetWindowPos(owner->window, &mx, &my);
+        glfwSetWindowPos(w, mx + static_cast<int>(pos.x), my + static_cast<int>(pos.y));
+    }
+
+    static VgVec2 vp_get_pos(VgViewport* vp) {
+        VgPlatformGLFW* owner = self_from_io();
+        GLFWwindow* w = win(vp);
+        if (!owner || !w) return vp ? vp->pos : VgVec2{};
+        int x = 0, y = 0, mx = 0, my = 0;
+        glfwGetWindowPos(w, &x, &y);
+        glfwGetWindowPos(owner->window, &mx, &my);
+        return {static_cast<f32>(x - mx), static_cast<f32>(y - my)};
+    }
+
+    struct Prev {
+        GLFWmousebuttonfun button = nullptr; GLFWcursorposfun pos = nullptr; GLFWscrollfun scroll = nullptr;
+        GLFWkeyfun key = nullptr; GLFWcharfun chr = nullptr; GLFWwindowfocusfun focus = nullptr; GLFWwindowsizefun size = nullptr;
+        GLFWcursorenterfun enter = nullptr;
+    } prev_;
+    int pad_jid_ = -1;
+    u32 pad_probe_frames_ = 0;
+    std::array<bool, k_gamepad_button_count> pad_buttons_{};
+    std::array<f32, k_gamepad_axis_count> pad_axes_{};
+
+    void poll_gamepad() {
+        if (pad_jid_ < 0) {
+            if (pad_probe_frames_++ % 30 != 0) return;
+            for (int jid = GLFW_JOYSTICK_1; jid <= GLFW_JOYSTICK_LAST; ++jid)
+                if (glfwJoystickIsGamepad(jid)) { pad_jid_ = jid; break; }
+            if (pad_jid_ < 0) return;
+            pad_buttons_.fill(false);
+            pad_axes_.fill(0.0f);
+            events_.push_back(VgEvent::make_gamepad_connected(true, pad_jid_));
+        }
+        GLFWgamepadstate st{};
+        if (!glfwGetGamepadState(pad_jid_, &st)) {
+            pad_jid_ = -1;
+            events_.push_back(VgEvent::make_gamepad_connected(false));
+            return;
+        }
+        // GLFW gamepad button order -> VgGamepadButton.
+        static constexpr VgGamepadButton map[15] = {
+            VgGamepadButton::A, VgGamepadButton::B, VgGamepadButton::X, VgGamepadButton::Y,
+            VgGamepadButton::LeftShoulder, VgGamepadButton::RightShoulder,
+            VgGamepadButton::Back, VgGamepadButton::Start, VgGamepadButton::Guide,
+            VgGamepadButton::LeftStick, VgGamepadButton::RightStick,
+            VgGamepadButton::DPadUp, VgGamepadButton::DPadRight, VgGamepadButton::DPadDown, VgGamepadButton::DPadLeft,
+        };
+        for (usize i = 0; i < 15; ++i) {
+            const bool down = st.buttons[i] == GLFW_PRESS;
+            const usize b = static_cast<usize>(map[i]);
+            if (down == pad_buttons_[b]) continue;
+            pad_buttons_[b] = down;
+            events_.push_back(VgEvent::make_gamepad_button(map[i], down));
+        }
+        // Sticks are -1..1 with +y down already; triggers are -1..1 -> 0..1.
+        const std::array<f32, k_gamepad_axis_count> axes = {
+            st.axes[GLFW_GAMEPAD_AXIS_LEFT_X], st.axes[GLFW_GAMEPAD_AXIS_LEFT_Y],
+            st.axes[GLFW_GAMEPAD_AXIS_RIGHT_X], st.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y],
+            (st.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] + 1.0f) * 0.5f,
+            (st.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] + 1.0f) * 0.5f,
+        };
+        for (usize i = 0; i < k_gamepad_axis_count; ++i) {
+            if (axes[i] == pad_axes_[i]) continue;
+            pad_axes_[i] = axes[i];
+            events_.push_back(VgEvent::make_gamepad_axis(static_cast<VgGamepadAxis>(i), axes[i]));
+        }
+    }
+    void* prev_owner_ = nullptr;
+    std::vector<VgEvent> events_;
+    std::array<GLFWcursor*, static_cast<usize>(VgMouseCursor::Count)> cursors_{};
+    VgMouseCursor current_cursor_ = VgMouseCursor::Arrow;
+    std::string clipboard_;
+    f64 time_base_ = 0.0;
+
+    static VgPlatformGLFW* self(GLFWwindow* w) { return static_cast<VgPlatformGLFW*>(glfwGetWindowUserPointer(w)); }
+
+    static VgModFlags map_mods(int m) noexcept {
+        VgModFlags f = VgModFlags::None;
+        if (m & GLFW_MOD_SHIFT)   f |= VgModFlags::Shift;
+        if (m & GLFW_MOD_CONTROL) f |= VgModFlags::Ctrl;
+        if (m & GLFW_MOD_ALT)     f |= VgModFlags::Alt;
+        if (m & GLFW_MOD_SUPER)   f |= VgModFlags::Super;
+        return f;
+    }
+
+    static int map_cursor(VgMouseCursor c) noexcept {
+        switch (c) {
+            case VgMouseCursor::TextInput:  return GLFW_IBEAM_CURSOR;
+            case VgMouseCursor::ResizeNS:   return GLFW_VRESIZE_CURSOR;
+            case VgMouseCursor::ResizeEW:   return GLFW_HRESIZE_CURSOR;
+#if defined(GLFW_RESIZE_NESW_CURSOR)   // GLFW 3.4+
+            case VgMouseCursor::ResizeNESW: return GLFW_RESIZE_NESW_CURSOR;
+            case VgMouseCursor::ResizeNWSE: return GLFW_RESIZE_NWSE_CURSOR;
+            case VgMouseCursor::Hand:       return GLFW_POINTING_HAND_CURSOR;
+            case VgMouseCursor::NotAllowed: return GLFW_NOT_ALLOWED_CURSOR;
+            case VgMouseCursor::Move:       return GLFW_RESIZE_ALL_CURSOR;
+#else                                   // GLFW 3.3: nearest standard shapes
+            case VgMouseCursor::ResizeNESW: return GLFW_CROSSHAIR_CURSOR;
+            case VgMouseCursor::ResizeNWSE: return GLFW_CROSSHAIR_CURSOR;
+            case VgMouseCursor::Hand:       return GLFW_HAND_CURSOR;
+            case VgMouseCursor::NotAllowed: return GLFW_ARROW_CURSOR;
+            case VgMouseCursor::Move:       return GLFW_CROSSHAIR_CURSOR;
+#endif
+            default:                        return GLFW_ARROW_CURSOR;
+        }
+    }
+
+    static VgKey map_key(int key) noexcept {
+        // Contiguous ranges first (GLFW key codes are ASCII-like for printables).
+        if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z)     return static_cast<VgKey>(static_cast<int>(VgKey::A) + (key - GLFW_KEY_A));
+        if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9)     return static_cast<VgKey>(static_cast<int>(VgKey::Num0) + (key - GLFW_KEY_0));
+        if (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F12)  return static_cast<VgKey>(static_cast<int>(VgKey::F1) + (key - GLFW_KEY_F1));
+        if (key >= GLFW_KEY_F13 && key <= GLFW_KEY_F24) return static_cast<VgKey>(static_cast<int>(VgKey::F13) + (key - GLFW_KEY_F13));
+        if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9) return static_cast<VgKey>(static_cast<int>(VgKey::Kp0) + (key - GLFW_KEY_KP_0));
+        switch (key) {
+            case GLFW_KEY_SPACE: return VgKey::Space;          case GLFW_KEY_APOSTROPHE: return VgKey::Apostrophe;
+            case GLFW_KEY_COMMA: return VgKey::Comma;          case GLFW_KEY_MINUS: return VgKey::Minus;
+            case GLFW_KEY_PERIOD: return VgKey::Period;        case GLFW_KEY_SLASH: return VgKey::Slash;
+            case GLFW_KEY_SEMICOLON: return VgKey::Semicolon;  case GLFW_KEY_EQUAL: return VgKey::Equal;
+            case GLFW_KEY_LEFT_BRACKET: return VgKey::LeftBracket; case GLFW_KEY_BACKSLASH: return VgKey::Backslash;
+            case GLFW_KEY_RIGHT_BRACKET: return VgKey::RightBracket; case GLFW_KEY_GRAVE_ACCENT: return VgKey::GraveAccent;
+            case GLFW_KEY_ESCAPE: return VgKey::Escape;        case GLFW_KEY_ENTER: return VgKey::Enter;
+            case GLFW_KEY_TAB: return VgKey::Tab;              case GLFW_KEY_BACKSPACE: return VgKey::Backspace;
+            case GLFW_KEY_INSERT: return VgKey::Insert;        case GLFW_KEY_DELETE: return VgKey::Delete;
+            case GLFW_KEY_RIGHT: return VgKey::RightArrow;     case GLFW_KEY_LEFT: return VgKey::LeftArrow;
+            case GLFW_KEY_DOWN: return VgKey::DownArrow;       case GLFW_KEY_UP: return VgKey::UpArrow;
+            case GLFW_KEY_PAGE_UP: return VgKey::PageUp;       case GLFW_KEY_PAGE_DOWN: return VgKey::PageDown;
+            case GLFW_KEY_HOME: return VgKey::Home;            case GLFW_KEY_END: return VgKey::End;
+            case GLFW_KEY_CAPS_LOCK: return VgKey::CapsLock;   case GLFW_KEY_SCROLL_LOCK: return VgKey::ScrollLock;
+            case GLFW_KEY_NUM_LOCK: return VgKey::NumLock;     case GLFW_KEY_PRINT_SCREEN: return VgKey::PrintScreen;
+            case GLFW_KEY_PAUSE: return VgKey::Pause;
+            case GLFW_KEY_KP_DECIMAL: return VgKey::KpDecimal; case GLFW_KEY_KP_DIVIDE: return VgKey::KpDivide;
+            case GLFW_KEY_KP_MULTIPLY: return VgKey::KpMultiply; case GLFW_KEY_KP_SUBTRACT: return VgKey::KpSubtract;
+            case GLFW_KEY_KP_ADD: return VgKey::KpAdd;         case GLFW_KEY_KP_ENTER: return VgKey::KpEnter;
+            case GLFW_KEY_KP_EQUAL: return VgKey::KpEqual;
+            case GLFW_KEY_LEFT_SHIFT: return VgKey::LeftShift; case GLFW_KEY_LEFT_CONTROL: return VgKey::LeftControl;
+            case GLFW_KEY_LEFT_ALT: return VgKey::LeftAlt;     case GLFW_KEY_LEFT_SUPER: return VgKey::LeftSuper;
+            case GLFW_KEY_RIGHT_SHIFT: return VgKey::RightShift; case GLFW_KEY_RIGHT_CONTROL: return VgKey::RightControl;
+            case GLFW_KEY_RIGHT_ALT: return VgKey::RightAlt;   case GLFW_KEY_RIGHT_SUPER: return VgKey::RightSuper;
+            case GLFW_KEY_MENU: return VgKey::Menu;
+            default: return VgKey::None;
+        }
+    }
+};
+
+static_assert(VgPlatformConcept<VgPlatformGLFW>, "VgPlatformGLFW must satisfy VgPlatformConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_GLFW || VG_BACKEND_GLFW

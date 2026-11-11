@@ -1,0 +1,173 @@
+// =============================================================================
+// VanGUI 2.0 — Android example (NativeActivity + EGL + OpenGL ES 3)
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Builds libvangui_example_android.so (CMake: Android NDK toolchain,
+// -DVG_BACKEND_ANDROID=ON -DVG_BACKEND_OPENGL3=ON). Package it as a
+// NativeActivity APK whose manifest sets
+//   <meta-data android:name="android.app.lib_name" android:value="vangui_example_android"/>
+//
+// Touch drives the UI (first finger = left button, drag scrolls). The UI is
+// scaled to the screen density.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/vg_oneliners.h"
+
+#include "vg_platform_android.vg"
+#include "vg_renderer_opengl3.vg"
+
+#include <EGL/egl.h>
+#include <android/configuration.h>
+#include <android/log.h>
+#include <android_native_app_glue.h>
+
+namespace {
+
+struct App {
+    android_app* app = nullptr;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    vg::VgPlatformAndroid platform;
+    vg::VgRendererOpenGL3 renderer;
+    vg::VgContextPtr ui;
+    vg::VgTextureID font_tex{};
+    bool ready = false;
+    bool show_demo = true;
+    int counter = 0;
+    float slider = 0.5f;
+};
+
+void* egl_proc(const char* name) {
+    return reinterpret_cast<void*>(eglGetProcAddress(name));
+}
+
+bool start_graphics(App& a) {
+    a.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (a.display == EGL_NO_DISPLAY || !eglInitialize(a.display, nullptr, nullptr)) return false;
+    const EGLint config_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                                   EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLConfig config{};
+    EGLint count = 0;
+    if (!eglChooseConfig(a.display, config_attrs, &config, 1, &count) || count < 1) return false;
+    a.surface = eglCreateWindowSurface(a.display, config, a.app->window, nullptr);
+    const EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    a.context = eglCreateContext(a.display, config, EGL_NO_CONTEXT, context_attrs);
+    if (a.surface == EGL_NO_SURFACE || a.context == EGL_NO_CONTEXT) return false;
+    if (!eglMakeCurrent(a.display, a.surface, a.surface, a.context)) return false;
+
+    a.platform.window = a.app->window;
+    a.platform.init();
+    a.renderer.get_proc_address = egl_proc;
+    a.renderer.use_es3 = true;
+    if (!a.renderer.init()) return false;
+
+    if (!a.ui) {
+        a.ui = vg::create_context();
+        // Android's baseline density is 160 dpi.
+        const int32_t density = AConfiguration_getDensity(a.app->config);
+        const float scale = density > 0 ? static_cast<float>(density) / 160.0f : 1.0f;
+        vg::get_style().scale_all_sizes(scale);
+        vg::get_style().font_scale_dpi = scale;
+    }
+    auto& atlas = vg::get_font_atlas();
+    if (!atlas.build()) return false;
+    a.font_tex = a.renderer.create_texture(atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data());
+    atlas.set_tex_id(a.font_tex);
+    a.ready = true;
+    return true;
+}
+
+void stop_graphics(App& a) {
+    if (a.ready) {
+        a.renderer.destroy_texture(a.font_tex);
+        a.renderer.shutdown();
+        a.platform.shutdown();
+    }
+    a.ready = false;
+    if (a.display != EGL_NO_DISPLAY) {
+        eglMakeCurrent(a.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (a.context != EGL_NO_CONTEXT) eglDestroyContext(a.display, a.context);
+        if (a.surface != EGL_NO_SURFACE) eglDestroySurface(a.display, a.surface);
+        eglTerminate(a.display);
+    }
+    a.display = EGL_NO_DISPLAY;
+    a.surface = EGL_NO_SURFACE;
+    a.context = EGL_NO_CONTEXT;
+}
+
+void draw_frame(App& a) {
+    if (!a.ready) return;
+    a.platform.window = a.app->window;
+    a.platform.new_frame();
+    a.renderer.new_frame();
+    vg::set_display_size(a.platform.get_display_size());
+    vg::set_framebuffer_scale(a.platform.get_framebuffer_scale());
+    vg::feed_events(a.platform.poll_events());
+    vg::new_frame();
+
+    vg::window("VanGUI on Android", [&] {
+        vg::text("Hello from VanGUI 2.0");
+        vg::button("Tap me", [&] { ++a.counter; });
+        vg::same_line();
+        vg::text("Taps: %d", a.counter);
+        vg::slider("Slider", a.slider, 0.0f, 1.0f);
+        vg::checkbox("Show demo window", a.show_demo);
+    });
+    if (a.show_demo) vg::show_demo_window(&a.show_demo);
+
+    vg::render();
+    using namespace vg::gl;
+    const vg::VgVec2 size = a.platform.get_display_size();
+    glViewport(0, 0, static_cast<GLsizei>(size.x), static_cast<GLsizei>(size.y));
+    glClearColor(0.10f, 0.10f, 0.12f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    a.renderer.render_draw_data(*vg::get_draw_data());
+    eglSwapBuffers(a.display, a.surface);
+}
+
+void on_cmd(android_app* app, int32_t cmd) {
+    App& a = *static_cast<App*>(app->userData);
+    switch (cmd) {
+    case APP_CMD_INIT_WINDOW:
+        if (app->window && !start_graphics(a)) {
+            __android_log_print(ANDROID_LOG_ERROR, "VanGUI", "graphics start failed");
+            stop_graphics(a);
+        }
+        break;
+    case APP_CMD_TERM_WINDOW:
+        stop_graphics(a);
+        break;
+    default:
+        break;
+    }
+}
+
+int32_t on_input(android_app* app, AInputEvent* event) {
+    App& a = *static_cast<App*>(app->userData);
+    return a.platform.process_event(event) ? 1 : 0;
+}
+
+} // namespace
+
+void android_main(android_app* app) {
+    App a;
+    a.app = app;
+    app->userData = &a;
+    app->onAppCmd = on_cmd;
+    app->onInputEvent = on_input;
+
+    while (!app->destroyRequested) {
+        int events = 0;
+        android_poll_source* source = nullptr;
+        // Block while there is no window; otherwise draw as fast as vsync allows.
+        while (ALooper_pollOnce(a.ready ? 0 : -1, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+            if (source) source->process(app, source);
+            if (app->destroyRequested) break;
+        }
+        draw_frame(a);
+    }
+    stop_graphics(a);
+    a.ui.reset();
+}

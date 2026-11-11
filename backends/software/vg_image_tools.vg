@@ -1,0 +1,306 @@
+// =============================================================================
+// VanGUI 2.0 — screen / window capture and images from files
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+// =============================================================================
+
+#include "vangui/core/vg_file.h"
+#include "vg_image_tools.h"
+#include "vangui/widgets/vg_extras.h"
+#include "vangui/widgets/vg_loading.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace vg {
+
+VgImage rasterize_draw_data(const VgDrawData& dd, VgColor background) {
+    VgImage out;
+    const f32 fw = dd.display_size.x * dd.framebuffer_scale.x, fh = dd.display_size.y * dd.framebuffer_scale.y;
+    if (!(fw >= 1.0f) || !(fh >= 1.0f) || !std::isfinite(fw) || !std::isfinite(fh) || fw > 16384.0f || fh > 16384.0f) return out;
+    VgRendererSoftware r;
+    if (!r.init()) return out;
+    r.resize(static_cast<u32>(fw), static_cast<u32>(fh));
+    r.set_clear_color(background);
+    // The lists were built for the application's renderer: give this one the
+    // font atlas under the id those lists use.
+    if (get_current_context()) {
+        VgFontAtlas& atlas = get_font_atlas();
+        if (atlas.is_built() && atlas.tex_id() != VgTextureID::None)
+            (void)r.register_texture(atlas.tex_id(), atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data());
+    }
+    r.new_frame();
+    r.render_draw_data(dd);
+    out = r.to_image();
+    r.shutdown();
+    return out;
+}
+
+namespace {
+
+constexpr f32 k_it_max_side = 16384.0f;
+
+/// Registers the textures the lists use that the resolver knows about.
+void it_resolve_textures(VgRendererSoftware& r, const VgDrawData& dd, const VgRasterTextureResolver& resolve, VgTextureID font_tex) {
+    if (!resolve) return;
+    std::vector<VgTextureID> seen;
+    for (const VgDrawList* list : dd.draw_lists) {
+        if (!list) continue;
+        for (const VgDrawCmd& cmd : list->commands()) {
+            const VgTextureID id = cmd.texture_id;
+            if (id == VgTextureID::None || id == font_tex) continue;
+            if (std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+            seen.push_back(id);
+            if (seen.size() > 4096) return;
+            const VgImage* img = resolve(id);
+            if (!img || img->empty() || img->width > 16384 || img->height > 16384) continue;
+            if (img->rgba.size() < static_cast<usize>(img->width) * img->height * 4) continue;
+            (void)r.register_texture(id, img->width, img->height, img->rgba.data());
+        }
+    }
+}
+
+} // namespace
+
+bool rasterize_draw_data(const VgDrawData& dd, VgImage& out, const VgRasterOptions& options) {
+    const f32 fw = dd.display_size.x * dd.framebuffer_scale.x, fh = dd.display_size.y * dd.framebuffer_scale.y;
+    if (!(fw >= 1.0f) || !(fh >= 1.0f) || !std::isfinite(fw) || !std::isfinite(fh) || fw > k_it_max_side || fh > k_it_max_side) return false;
+    const u32 w = static_cast<u32>(fw), h = static_cast<u32>(fh);
+    const usize bytes = static_cast<usize>(w) * h * 4;
+    const bool over = !options.clear && out.width == w && out.height == h && out.rgba.size() >= bytes;
+
+    VgRendererSoftware r;
+    if (!r.init()) return false;
+    r.resize(w, h);
+    r.set_clear_color(over ? VgColor(0, 0, 0, 0) : options.clear_color);
+    VgTextureID font_tex = VgTextureID::None;
+    if (get_current_context()) {
+        VgFontAtlas& atlas = get_font_atlas();
+        if (atlas.is_built() && atlas.tex_id() != VgTextureID::None) {
+            font_tex = atlas.tex_id();
+            (void)r.register_texture(font_tex, atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data());
+        }
+    }
+    it_resolve_textures(r, dd, options.resolve, font_tex);
+    r.new_frame();
+    r.render_draw_data(dd);
+    VgImage frame = r.to_image();
+    r.shutdown();
+    if (frame.width != w || frame.height != h || frame.rgba.size() < bytes) return false;
+
+    if (!over) {
+        out = std::move(frame);
+        return true;
+    }
+    // Straight-alpha "over" onto what the caller already had.
+    for (usize i = 0; i < bytes; i += 4) {
+        const u32 sa = frame.rgba[i + 3];
+        if (sa == 0) continue;
+        const u32 da = out.rgba[i + 3];
+        const u32 inv = 255u - sa;
+        const u32 oa = sa * 255u + da * inv;                   // result alpha * 255
+        for (usize c = 0; c < 3; ++c) {
+            const u32 num = frame.rgba[i + c] * sa * 255u + out.rgba[i + c] * da * inv;
+            out.rgba[i + c] = static_cast<u8>(oa ? (num + oa / 2) / oa : 0u);
+        }
+        out.rgba[i + 3] = static_cast<u8>((oa + 127u) / 255u);
+    }
+    return true;
+}
+
+bool rasterize_draw_list(const VgDrawList& draw_list, VgImage& out, u32 width, u32 height, VgVec2 origin, f32 scale,
+                         const VgRasterOptions& options) {
+    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
+    if (!std::isfinite(scale) || scale <= 0.0f || scale > 64.0f) return false;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) return false;
+    VgDrawData dd;
+    // The renderer only reads the list; VgDrawData stores non-const pointers
+    // because the frame's own lists are mutable.
+    dd.draw_lists.push_back(const_cast<VgDrawList*>(&draw_list));
+    dd.display_pos = origin;
+    dd.display_size = {static_cast<f32>(width) / scale, static_cast<f32>(height) / scale};
+    dd.framebuffer_scale = {scale, scale};
+    VgImage frame;
+    VgRasterOptions inner = options;
+    if (!options.clear && (out.width != width || out.height != height)) inner.clear = true;
+    if (!inner.clear) frame = out;
+    if (!rasterize_draw_data(dd, frame, inner)) return false;
+    // display_size * scale can round a pixel short of the size asked for.
+    if (frame.width != width || frame.height != height) {
+        VgImage sized;
+        sized.width = width;
+        sized.height = height;
+        sized.rgba.assign(static_cast<usize>(width) * height * 4, 0);
+        const u32 cw = std::min(width, frame.width), ch = std::min(height, frame.height);
+        for (u32 y = 0; y < ch; ++y)
+            std::copy_n(frame.rgba.begin() + static_cast<std::ptrdiff_t>(static_cast<usize>(y) * frame.width * 4), static_cast<usize>(cw) * 4,
+                        sized.rgba.begin() + static_cast<std::ptrdiff_t>(static_cast<usize>(y) * width * 4));
+        frame = std::move(sized);
+    }
+    out = std::move(frame);
+    return true;
+}
+
+void rasterize_coverage(const VgDrawList& draw_list, u32 idx_begin, u8* dst, i32 w, i32 h, i32 pitch, VgVec2 origin, f32 scale) {
+    if (!dst || w <= 0 || h <= 0 || pitch < w || w > 16384 || h > 16384) return;
+    if (!std::isfinite(scale) || scale <= 0.0f || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return;
+    const std::span<const VgDrawVert> vtx = draw_list.vertices();
+    const std::span<const VgDrawIdx> idx = draw_list.indices();
+    const f32 fw = static_cast<f32>(w), fh = static_cast<f32>(h);
+    for (usize t = idx_begin; t + 2 < idx.size(); t += 3) {
+        if (idx[t] >= vtx.size() || idx[t + 1] >= vtx.size() || idx[t + 2] >= vtx.size()) continue;
+        const VgDrawVert& va = vtx[idx[t]];
+        const VgDrawVert& vb = vtx[idx[t + 1]];
+        const VgDrawVert& vc = vtx[idx[t + 2]];
+        const VgVec2 a{(va.pos.x - origin.x) * scale, (va.pos.y - origin.y) * scale};
+        const VgVec2 b{(vb.pos.x - origin.x) * scale, (vb.pos.y - origin.y) * scale};
+        const VgVec2 c{(vc.pos.x - origin.x) * scale, (vc.pos.y - origin.y) * scale};
+        const f32 area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (!(std::fabs(area) > 1e-9f)) continue;              // degenerate, or NaN
+        const f32 inv = 1.0f / area;
+        const f32 fx0 = std::min({a.x, b.x, c.x}), fx1 = std::max({a.x, b.x, c.x});
+        const f32 fy0 = std::min({a.y, b.y, c.y}), fy1 = std::max({a.y, b.y, c.y});
+        if (!(fx1 >= 0.0f) || !(fy1 >= 0.0f) || !(fx0 <= fw) || !(fy0 <= fh)) continue;
+        const i32 x0 = static_cast<i32>(std::floor(std::max(fx0, 0.0f))), x1 = static_cast<i32>(std::ceil(std::min(fx1, fw)));
+        const i32 y0 = static_cast<i32>(std::floor(std::max(fy0, 0.0f))), y1 = static_cast<i32>(std::ceil(std::min(fy1, fh)));
+        const f32 aa = static_cast<f32>(va.col.a()), ab = static_cast<f32>(vb.col.a()), ac = static_cast<f32>(vc.col.a());
+        if (aa + ab + ac <= 0.0f) continue;
+        for (i32 y = y0; y < y1 && y < h; ++y) {
+            for (i32 x = x0; x < x1 && x < w; ++x) {
+                f32 sum = 0.0f;
+                for (i32 sy = 0; sy < 4; ++sy) {
+                    for (i32 sx = 0; sx < 4; ++sx) {
+                        const f32 px = static_cast<f32>(x) + (static_cast<f32>(sx) + 0.5f) * 0.25f;
+                        const f32 py = static_cast<f32>(y) + (static_cast<f32>(sy) + 0.5f) * 0.25f;
+                        const f32 w0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * inv;
+                        const f32 w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * inv;
+                        const f32 w2 = 1.0f - w0 - w1;
+                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                        sum += w0 * aa + w1 * ab + w2 * ac;
+                    }
+                }
+                if (sum <= 0.0f) continue;
+                const f32 cov = std::clamp(sum / (16.0f * 255.0f), 0.0f, 1.0f);
+                u8& d = dst[static_cast<usize>(y) * static_cast<usize>(pitch) + static_cast<usize>(x)];
+                const f32 blended = static_cast<f32>(d) + (255.0f - static_cast<f32>(d)) * cov;
+                d = static_cast<u8>(blended >= 255.0f ? 255.0f : blended + 0.5f);
+            }
+        }
+    }
+}
+
+bool capture_frame(VgImage& out, const VgRasterOptions& options) {
+    if (!get_current_context()) return false;
+    const VgDrawData* dd = get_draw_data();
+    return dd && rasterize_draw_data(*dd, out, options);
+}
+
+bool capture_screen(const char* png_path, VgColor background) {
+    if (!png_path || !*png_path || !get_current_context()) return false;
+    const VgDrawData* dd = get_draw_data();
+    if (!dd) return false;
+    const VgImage img = rasterize_draw_data(*dd, background);
+    return img.width > 0 && img.height > 0 && write_png(png_path, img);
+}
+
+bool capture_window(std::string_view window_name, const char* png_path, VgColor background) {
+    if (!png_path || !*png_path || !get_current_context()) return false;
+    VgDrawData dd;
+    if (!get_window_draw_data(window_name, &dd)) return false;
+    const VgImage img = rasterize_draw_data(dd, background);
+    return img.width > 0 && img.height > 0 && write_png(png_path, img);
+}
+
+// ---------------------------------------------------------------------------
+// Image cache
+// ---------------------------------------------------------------------------
+VgImageCache::VgImageCache(CreateTexture create, DestroyTexture destroy)
+    : create_(std::move(create)), destroy_(std::move(destroy)) {}
+
+VgImageCache::~VgImageCache() { clear(); }
+
+void VgImageCache::clear() {
+    for (auto& [path, e] : entries_)
+        if (e.file.texture != VgTextureID::None && destroy_) destroy_(e.file.texture);
+    entries_.clear();
+}
+
+void VgImageCache::new_frame(u64 unused_frames) {
+    ++frame_;
+    if ((frame_ & 63u) != 0) return;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (frame_ > it->second.last_used + unused_frames) {
+            if (it->second.file.texture != VgTextureID::None && destroy_) destroy_(it->second.file.texture);
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+VgImageFile VgImageCache::get(std::string_view path) {
+    VgImageFile failed;
+    failed.failed = true;
+    if (path.empty() || path.size() > 4096) return failed;
+    const std::string key(path);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second.last_used = frame_;
+        return it->second.file;
+    }
+    if (entries_.size() >= k_max_entries) return failed;         // a full cache refuses, it does not grow
+    Entry e;
+    e.last_used = frame_;
+    e.file.failed = true;
+    // Read with a size limit, so a huge or endless file cannot take the memory.
+    std::vector<u8> bytes;
+    if (std::FILE* f = file_open(key.c_str(), "rb")) {
+        u8 chunk[65536];
+        usize n;
+        bool too_big = false;
+        while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            if (bytes.size() + n > k_max_file_bytes) { too_big = true; break; }
+            bytes.insert(bytes.end(), chunk, chunk + n);
+        }
+        std::fclose(f);
+        VgImage img;
+        if (!too_big && !bytes.empty() && decode_png(bytes, &img) && img.width > 0 && img.height > 0 &&
+            static_cast<u32>(img.width) <= k_max_dimension && static_cast<u32>(img.height) <= k_max_dimension &&
+            img.rgba.size() >= static_cast<usize>(img.width) * static_cast<usize>(img.height) * 4 && create_) {
+            const VgTextureID tex = create_(static_cast<u32>(img.width), static_cast<u32>(img.height), img.rgba.data());
+            if (tex != VgTextureID::None) {
+                e.file.texture = tex;
+                e.file.size = {static_cast<f32>(img.width), static_cast<f32>(img.height)};
+                e.file.ready = true;
+                e.file.failed = false;
+            }
+        }
+    }
+    const VgImageFile result = e.file;
+    entries_.emplace(key, e);            // failures are remembered too: no retry storm on a missing file
+    return result;
+}
+
+bool VgImageCache::image(std::string_view path, VgVec2 size, f32 rounding) {
+    const VgImageFile f = get(path);
+    if (!std::isfinite(size.x) || size.x < 0.0f) size.x = 0.0f;
+    if (!std::isfinite(size.y) || size.y < 0.0f) size.y = 0.0f;
+    if (!f.ready) {
+        skeleton({size.x > 0.0f ? size.x : 64.0f, size.y > 0.0f ? size.y : 64.0f}, std::max(rounding, 0.0f));
+        return false;
+    }
+    if (size.x == 0.0f && size.y == 0.0f) size = f.size;
+    else if (size.x == 0.0f) size.x = size.y * f.size.x / f.size.y;
+    else if (size.y == 0.0f) size.y = size.x * f.size.y / f.size.x;
+    if (rounding > 0.0f && std::isfinite(rounding)) {
+        const VgVec2 p = get_cursor_screen_pos();
+        get_window_draw_list()->add_image_rounded(f.texture, p, {p.x + size.x, p.y + size.y}, {0, 0}, {1, 1},
+                                                  VgColor(255, 255, 255, 255), rounding);
+        dummy(size);
+    } else {
+        vg::image(f.texture, size);
+    }
+    return true;
+}
+
+} // namespace vg

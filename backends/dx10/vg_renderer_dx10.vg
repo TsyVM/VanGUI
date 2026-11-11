@@ -1,0 +1,628 @@
+// =============================================================================
+// VanGUI 2.0 — Direct3D 10 Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_dx10.cpp. Satisfies VgRendererConcept.
+//
+// The application owns the ID3D10Device and its swap chain (as in 1.x):
+// render_draw_data() draws into the render target that is bound when it is
+// called and restores all pipeline state it touches. The application presents.
+//
+//   vg::VgRendererDX10 renderer;
+//   renderer.set_device(d3d10_device);       // AddRef'd, released in shutdown()
+//   renderer.init();
+//   ... per frame:
+//   device->OMSetRenderTargets(1, &main_rtv, nullptr);
+//   device->ClearRenderTargetView(main_rtv, clear);
+//   renderer.render_draw_data(*vg::get_draw_data());
+//   swap_chain->Present(1, 0);
+//
+// Extras over 1.x: framebuffer_scale, backdrop blur (VgBlurDX10, same
+// shaders as Direct3D 11 at feature level 10.0), sampler-filter commands,
+// unknown texture ids skipped, multi-viewport swap chains through DXGI.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+#include "vg_blur_dx10.h"
+
+#include <d3d10.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "d3d10.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "dxgi.lib")
+#endif
+
+namespace vg {
+
+namespace dx10_detail {
+
+inline constexpr const char* k_shaders = R"(
+cbuffer VgConstants : register(b0) { float4x4 projection; };
+struct VSInput { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+struct PSInput { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+PSInput VSMain(VSInput input) {
+    PSInput o;
+    o.pos = mul(projection, float4(input.pos, 0.0f, 1.0f));
+    o.uv  = input.uv;
+    o.col = input.col;
+    return o;
+}
+Texture2D    tex0  : register(t0);
+SamplerState samp0 : register(s0);
+float4 PSMain(PSInput input) : SV_TARGET { return input.col * tex0.Sample(samp0, input.uv); }
+)";
+
+template <typename T> inline void safe_release(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+/// Everything render_draw_data() changes, captured and put back (1.x BACKUP_DX10_STATE).
+struct Backup {
+    UINT                        scissor_count = 0, viewport_count = 0;
+    D3D10_RECT                  scissors[D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    D3D10_VIEWPORT              viewports[D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    ID3D10RasterizerState*      rs = nullptr;
+    ID3D10BlendState*           blend = nullptr;
+    FLOAT                       blend_factor[4]{};
+    UINT                        sample_mask = 0;
+    ID3D10DepthStencilState*    depth = nullptr;
+    UINT                        stencil_ref = 0;
+    ID3D10ShaderResourceView*   ps_srv = nullptr;
+    ID3D10SamplerState*         ps_sampler = nullptr;
+    ID3D10PixelShader*          ps = nullptr;
+    ID3D10VertexShader*         vs = nullptr;
+    ID3D10GeometryShader*       gs = nullptr;
+    ID3D10Buffer*               vs_cb = nullptr;
+    ID3D10Buffer*               ps_cb = nullptr;
+    D3D10_PRIMITIVE_TOPOLOGY    topology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D10Buffer*               ib = nullptr;
+    DXGI_FORMAT                 ib_format = DXGI_FORMAT_UNKNOWN;
+    UINT                        ib_offset = 0;
+    ID3D10Buffer*               vb = nullptr;
+    UINT                        vb_stride = 0, vb_offset = 0;
+    ID3D10InputLayout*          layout = nullptr;
+    ID3D10RenderTargetView*     rtv = nullptr;
+    ID3D10DepthStencilView*     dsv = nullptr;
+
+    void capture(ID3D10Device* d) {
+        scissor_count = viewport_count = D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        d->RSGetScissorRects(&scissor_count, scissors);
+        d->RSGetViewports(&viewport_count, viewports);
+        d->RSGetState(&rs);
+        d->OMGetBlendState(&blend, blend_factor, &sample_mask);
+        d->OMGetDepthStencilState(&depth, &stencil_ref);
+        d->PSGetShaderResources(0, 1, &ps_srv);
+        d->PSGetSamplers(0, 1, &ps_sampler);
+        d->PSGetShader(&ps);
+        d->VSGetShader(&vs);
+        d->GSGetShader(&gs);
+        d->VSGetConstantBuffers(0, 1, &vs_cb);
+        d->PSGetConstantBuffers(0, 1, &ps_cb);
+        d->IAGetPrimitiveTopology(&topology);
+        d->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
+        d->IAGetVertexBuffers(0, 1, &vb, &vb_stride, &vb_offset);
+        d->IAGetInputLayout(&layout);
+        d->OMGetRenderTargets(1, &rtv, &dsv);
+    }
+
+    void restore(ID3D10Device* d) {
+        d->RSSetScissorRects(scissor_count, scissors);
+        d->RSSetViewports(viewport_count, viewports);
+        d->RSSetState(rs);
+        d->OMSetBlendState(blend, blend_factor, sample_mask);
+        d->OMSetDepthStencilState(depth, stencil_ref);
+        d->PSSetShaderResources(0, 1, &ps_srv);
+        d->PSSetSamplers(0, 1, &ps_sampler);
+        d->PSSetShader(ps);
+        d->VSSetShader(vs);
+        d->GSSetShader(gs);
+        d->VSSetConstantBuffers(0, 1, &vs_cb);
+        d->PSSetConstantBuffers(0, 1, &ps_cb);
+        d->IASetPrimitiveTopology(topology);
+        d->IASetIndexBuffer(ib, ib_format, ib_offset);
+        d->IASetVertexBuffers(0, 1, &vb, &vb_stride, &vb_offset);
+        d->IASetInputLayout(layout);
+        d->OMSetRenderTargets(1, &rtv, dsv);
+        safe_release(rs); safe_release(blend); safe_release(depth); safe_release(ps_srv); safe_release(ps_sampler);
+        safe_release(ps); safe_release(vs); safe_release(gs); safe_release(vs_cb); safe_release(ps_cb);
+        safe_release(ib); safe_release(vb); safe_release(layout); safe_release(rtv); safe_release(dsv);
+    }
+};
+
+} // namespace dx10_detail
+
+class VgRendererDX10 {
+public:
+    VgRendererDX10() = default;
+    VgRendererDX10(const VgRendererDX10&) = delete;
+    VgRendererDX10& operator=(const VgRendererDX10&) = delete;
+    ~VgRendererDX10() { shutdown(); }
+
+    /// The application's device. AddRef'd by init(), released by shutdown().
+    void set_device(ID3D10Device* device) noexcept { pending_device_ = device; }
+
+    // -- VgRendererConcept --
+
+    bool init() {
+        if (device_) return true;
+        if (!pending_device_) { debug_log("dx10: set_device() before init()"); return false; }
+        device_ = pending_device_;
+        device_->AddRef();
+        if (!create_device_objects()) { shutdown(); return false; }
+        return true;
+    }
+
+    void shutdown() {
+        if (!device_) return;
+        uninstall_viewport_callbacks();
+        invalidate_device_objects();
+        for (TextureEntry& t : textures_) dx10_detail::safe_release(t.srv);
+        textures_.clear();
+        dx10_detail::safe_release(device_);
+        pending_device_ = nullptr;
+    }
+
+    void new_frame() {
+        if (device_ && !vs_) (void)create_device_objects();
+    }
+
+    void render_draw_data(const VgDrawData& dd) {
+        using namespace dx10_detail;
+        if (!device_ || !vs_) return;
+        const f32 fb_w = dd.display_size.x * dd.framebuffer_scale.x;
+        const f32 fb_h = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+
+        usize total_vtx = 0, total_idx = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            total_vtx += list->vertices().size();
+            total_idx += list->indices().size();
+        }
+        if (total_vtx == 0 || total_idx == 0 || total_vtx > 0x7FFFFFFu || total_idx > 0x7FFFFFFu) return;
+        if (!ensure_buffers(static_cast<u32>(total_vtx), static_cast<u32>(total_idx))) return;
+
+        void* vp = nullptr;
+        void* ip = nullptr;
+        if (FAILED(vb_->Map(D3D10_MAP_WRITE_DISCARD, 0, &vp)) || !vp) return;
+        if (FAILED(ib_->Map(D3D10_MAP_WRITE_DISCARD, 0, &ip)) || !ip) { vb_->Unmap(); return; }
+        auto* vd = static_cast<VgDrawVert*>(vp);
+        auto* id = static_cast<VgDrawIdx*>(ip);
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            std::memcpy(vd, vtx.data(), vtx.size_bytes());
+            std::memcpy(id, idx.data(), idx.size_bytes());
+            vd += vtx.size();
+            id += idx.size();
+        }
+        vb_->Unmap();
+        ib_->Unmap();
+
+        // Projection over the display rect (no half-texel offset in Direct3D 10).
+        void* cp = nullptr;
+        if (SUCCEEDED(cb_->Map(D3D10_MAP_WRITE_DISCARD, 0, &cp)) && cp) {
+            const f32 L = dd.display_pos.x, R = dd.display_pos.x + dd.display_size.x;
+            const f32 T = dd.display_pos.y, B = dd.display_pos.y + dd.display_size.y;
+            const float mvp[4][4] = {
+                {2.0f / (R - L), 0.0f, 0.0f, 0.0f},
+                {0.0f, 2.0f / (T - B), 0.0f, 0.0f},
+                {0.0f, 0.0f, 0.5f, 0.0f},
+                {(R + L) / (L - R), (T + B) / (B - T), 0.5f, 1.0f},
+            };
+            std::memcpy(cp, mvp, sizeof(mvp));
+            cb_->Unmap();
+        }
+
+        Backup backup;
+        backup.capture(device_);
+        setup_render_state(fb_w, fb_h);
+
+        const VgVec2 off = dd.display_pos, sc = dd.framebuffer_scale;
+        u32 global_vtx = 0, global_idx = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const u32 nv = static_cast<u32>(list->vertices().size());
+            const u32 ni = static_cast<u32>(list->indices().size());
+            set_filter(VgSamplerFilter::Linear);
+            for (const VgDrawCmd& cmd : list->commands()) {
+                VgSamplerFilter filter{};
+                if (VgDrawList::sampler_command(cmd, &filter)) { set_filter(filter); continue; }
+                if (VgDrawList::is_blur_command(cmd)) {
+                    const VgBlurRequest* req = list->blur_request(cmd);
+                    if (req && blur_enabled_ && blur_.ready() && blur_.apply(*req, dd)) {
+                        ++blurs_drawn_;
+                        setup_render_state(fb_w, fb_h);
+                        set_filter(filter_);
+                    }
+                    continue;
+                }
+                if (cmd.callback) {
+                    cmd.callback(cmd, cmd.user_data);
+                    setup_render_state(fb_w, fb_h);
+                    set_filter(filter_);
+                    continue;
+                }
+                if (cmd.elem_count == 0 || static_cast<u64>(cmd.idx_offset) + cmd.elem_count > ni || cmd.vtx_offset >= nv) continue;
+                const f32 x0 = std::clamp((cmd.clip_rect.min.x - off.x) * sc.x, 0.0f, fb_w);
+                const f32 y0 = std::clamp((cmd.clip_rect.min.y - off.y) * sc.y, 0.0f, fb_h);
+                const f32 x1 = std::clamp((cmd.clip_rect.max.x - off.x) * sc.x, 0.0f, fb_w);
+                const f32 y1 = std::clamp((cmd.clip_rect.max.y - off.y) * sc.y, 0.0f, fb_h);
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                const D3D10_RECT r = {static_cast<LONG>(x0), static_cast<LONG>(y0), static_cast<LONG>(x1), static_cast<LONG>(y1)};
+                device_->RSSetScissorRects(1, &r);
+                ID3D10ShaderResourceView* srv = lookup(cmd.texture_id);
+                if (!srv) continue;
+                device_->PSSetShaderResources(0, 1, &srv);
+                device_->DrawIndexed(cmd.elem_count, global_idx + cmd.idx_offset, static_cast<INT>(global_vtx + cmd.vtx_offset));
+            }
+            global_vtx += nv;
+            global_idx += ni;
+        }
+        backup.restore(device_);
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!device_ || !pixels || width == 0 || height == 0 ||
+            width > D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            return VgTextureID::None;
+        D3D10_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D10_USAGE_DEFAULT;
+        desc.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+        D3D10_SUBRESOURCE_DATA init{};
+        init.pSysMem = pixels;
+        init.SysMemPitch = width * 4;
+        ID3D10Texture2D* tex = nullptr;
+        if (FAILED(device_->CreateTexture2D(&desc, &init, &tex)) || !tex) return VgTextureID::None;
+        D3D10_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        ID3D10ShaderResourceView* srv = nullptr;
+        const HRESULT hr = device_->CreateShaderResourceView(tex, &sd, &srv);
+        tex->Release();
+        if (FAILED(hr) || !srv) return VgTextureID::None;
+        const u64 id = next_id_++;
+        textures_.push_back({id, srv});
+        return static_cast<VgTextureID>(id);
+    }
+
+    void destroy_texture(VgTextureID tex_id) {
+        const u64 key = static_cast<u64>(tex_id);
+        const auto it = std::find_if(textures_.begin(), textures_.end(), [key](const TextureEntry& e) { return e.id == key; });
+        if (it == textures_.end()) return;
+        dx10_detail::safe_release(it->srv);
+        textures_.erase(it);
+    }
+
+    // -- Device objects (1.x CreateDeviceObjects / InvalidateDeviceObjects) --
+
+    bool create_device_objects() {
+        using namespace dx10_detail;
+        if (!device_) return false;
+        if (vs_) return true;
+        ID3DBlob* vs_blob = nullptr;
+        ID3DBlob* ps_blob = nullptr;
+        bool ok = compile("VSMain", "vs_4_0", &vs_blob) && compile("PSMain", "ps_4_0", &ps_blob);
+        ok = ok && SUCCEEDED(device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &vs_));
+        ok = ok && SUCCEEDED(device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), &ps_));
+        if (ok) {
+            const D3D10_INPUT_ELEMENT_DESC layout[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, static_cast<UINT>(offsetof(VgDrawVert, pos)), D3D10_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0, static_cast<UINT>(offsetof(VgDrawVert, uv)),  D3D10_INPUT_PER_VERTEX_DATA, 0},
+                {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, static_cast<UINT>(offsetof(VgDrawVert, col)), D3D10_INPUT_PER_VERTEX_DATA, 0},
+            };
+            ok = SUCCEEDED(device_->CreateInputLayout(layout, 3, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &layout_));
+        }
+        safe_release(vs_blob);
+        safe_release(ps_blob);
+
+        D3D10_BUFFER_DESC cbd{};
+        cbd.ByteWidth = 64;
+        cbd.Usage = D3D10_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+        ok = ok && SUCCEEDED(device_->CreateBuffer(&cbd, nullptr, &cb_));
+
+        D3D10_BLEND_DESC bd{};
+        bd.BlendEnable[0] = TRUE;
+        bd.SrcBlend = D3D10_BLEND_SRC_ALPHA;
+        bd.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+        bd.BlendOp = D3D10_BLEND_OP_ADD;
+        bd.SrcBlendAlpha = D3D10_BLEND_ONE;
+        bd.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+        bd.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        bd.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        ok = ok && SUCCEEDED(device_->CreateBlendState(&bd, &blend_));
+
+        D3D10_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D10_FILL_SOLID;
+        rd.CullMode = D3D10_CULL_NONE;
+        rd.ScissorEnable = TRUE;
+        rd.DepthClipEnable = TRUE;
+        ok = ok && SUCCEEDED(device_->CreateRasterizerState(&rd, &raster_));
+
+        D3D10_DEPTH_STENCIL_DESC dsd{};
+        dsd.DepthEnable = FALSE;
+        dsd.DepthWriteMask = D3D10_DEPTH_WRITE_MASK_ALL;
+        dsd.DepthFunc = D3D10_COMPARISON_ALWAYS;
+        dsd.StencilEnable = FALSE;
+        dsd.FrontFace.StencilFailOp = dsd.FrontFace.StencilDepthFailOp = dsd.FrontFace.StencilPassOp = D3D10_STENCIL_OP_KEEP;
+        dsd.FrontFace.StencilFunc = D3D10_COMPARISON_ALWAYS;
+        dsd.BackFace = dsd.FrontFace;
+        ok = ok && SUCCEEDED(device_->CreateDepthStencilState(&dsd, &depth_));
+
+        D3D10_SAMPLER_DESC sd{};
+        sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D10_COMPARISON_ALWAYS;
+        ok = ok && SUCCEEDED(device_->CreateSamplerState(&sd, &sampler_linear_));
+        sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT;
+        ok = ok && SUCCEEDED(device_->CreateSamplerState(&sd, &sampler_nearest_));
+
+        if (!ok) {
+            debug_log("dx10: failed to create device objects");
+            invalidate_device_objects();
+            return false;
+        }
+        if (!blur_.init(device_)) debug_log("dx10: backdrop blur unavailable (panels show their tint only)");
+        return true;
+    }
+
+    void invalidate_device_objects() {
+        using namespace dx10_detail;
+        blur_.shutdown();
+        safe_release(vb_); safe_release(ib_);
+        vb_size_ = ib_size_ = 0;
+        safe_release(sampler_linear_); safe_release(sampler_nearest_);
+        safe_release(depth_); safe_release(raster_); safe_release(blend_);
+        safe_release(cb_); safe_release(layout_); safe_release(ps_); safe_release(vs_);
+    }
+
+    // -- Multi-viewport --
+
+    /// Pair with VgPlatformWin32::install_viewport_callbacks().
+    void install_viewport_callbacks() {
+        if (!device_ || !get_current_context()) return;
+        VgPlatformIO& io = get_platform_io();
+        io.renderer_user_data = this;
+        io.renderer_create_window = &VgRendererDX10::vp_create;
+        io.renderer_destroy_window = &VgRendererDX10::vp_destroy;
+        io.renderer_set_window_size = &VgRendererDX10::vp_set_size;
+        io.renderer_render_window = &VgRendererDX10::vp_render;
+        io.renderer_swap_buffers = &VgRendererDX10::vp_swap;
+    }
+
+    // -- Extras --
+
+    void set_blur_enabled(bool on) noexcept { blur_enabled_ = on; }
+    VG_NODISCARD bool blur_supported() const noexcept { return blur_.ready(); }
+    VG_NODISCARD u64 blurs_drawn() const noexcept { return blurs_drawn_; }
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size(); }
+    VG_NODISCARD ID3D10Device* device() const noexcept { return device_; }
+
+private:
+    struct TextureEntry {
+        u64                        id = 0;
+        ID3D10ShaderResourceView*  srv = nullptr;
+    };
+    struct ViewportData {
+        IDXGISwapChain*          swap = nullptr;
+        ID3D10RenderTargetView*  rtv = nullptr;
+    };
+
+    bool compile(const char* entry, const char* profile, ID3DBlob** out) {
+        ID3DBlob* errors = nullptr;
+        const HRESULT hr = D3DCompile(dx10_detail::k_shaders, std::strlen(dx10_detail::k_shaders), "vg_dx10", nullptr, nullptr,
+                                      entry, profile, 0, 0, out, &errors);
+        if (errors) {
+            if (FAILED(hr)) debug_log("dx10: %s", static_cast<const char*>(errors->GetBufferPointer()));
+            errors->Release();
+        }
+        return SUCCEEDED(hr) && *out;
+    }
+
+    bool ensure_buffers(u32 vtx, u32 idx) {
+        using namespace dx10_detail;
+        if (!vb_ || vb_size_ < vtx) {
+            safe_release(vb_);
+            D3D10_BUFFER_DESC d{};
+            d.ByteWidth = (vtx + 5000) * static_cast<UINT>(sizeof(VgDrawVert));
+            d.Usage = D3D10_USAGE_DYNAMIC;
+            d.BindFlags = D3D10_BIND_VERTEX_BUFFER;
+            d.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateBuffer(&d, nullptr, &vb_)) || !vb_) { vb_ = nullptr; vb_size_ = 0; return false; }
+            vb_size_ = vtx + 5000;
+        }
+        if (!ib_ || ib_size_ < idx) {
+            safe_release(ib_);
+            D3D10_BUFFER_DESC d{};
+            d.ByteWidth = (idx + 10000) * static_cast<UINT>(sizeof(VgDrawIdx));
+            d.Usage = D3D10_USAGE_DYNAMIC;
+            d.BindFlags = D3D10_BIND_INDEX_BUFFER;
+            d.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateBuffer(&d, nullptr, &ib_)) || !ib_) { ib_ = nullptr; ib_size_ = 0; return false; }
+            ib_size_ = idx + 10000;
+        }
+        return true;
+    }
+
+    void setup_render_state(f32 fb_w, f32 fb_h) {
+        D3D10_VIEWPORT vp{};
+        vp.Width = static_cast<UINT>(fb_w);
+        vp.Height = static_cast<UINT>(fb_h);
+        vp.MaxDepth = 1.0f;
+        device_->RSSetViewports(1, &vp);
+        const UINT stride = sizeof(VgDrawVert), offset = 0;
+        device_->IASetInputLayout(layout_);
+        device_->IASetVertexBuffers(0, 1, &vb_, &stride, &offset);
+        device_->IASetIndexBuffer(ib_, sizeof(VgDrawIdx) == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+        device_->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        device_->VSSetShader(vs_);
+        device_->VSSetConstantBuffers(0, 1, &cb_);
+        device_->PSSetShader(ps_);
+        device_->PSSetSamplers(0, 1, &sampler_linear_);
+        device_->GSSetShader(nullptr);
+        const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        device_->OMSetBlendState(blend_, blend_factor, 0xffffffff);
+        device_->OMSetDepthStencilState(depth_, 0);
+        device_->RSSetState(raster_);
+    }
+
+    void set_filter(VgSamplerFilter f) {
+        filter_ = f;
+        ID3D10SamplerState* s = f == VgSamplerFilter::Nearest ? sampler_nearest_ : sampler_linear_;
+        device_->PSSetSamplers(0, 1, &s);
+    }
+
+    ID3D10ShaderResourceView* lookup(VgTextureID id) const noexcept {
+        const u64 key = static_cast<u64>(id);
+        if (key == 0) return nullptr;
+        if (last_lookup_ < textures_.size() && textures_[last_lookup_].id == key) return textures_[last_lookup_].srv;
+        for (usize i = 0; i < textures_.size(); ++i)
+            if (textures_[i].id == key) { last_lookup_ = i; return textures_[i].srv; }
+        return nullptr;
+    }
+
+    // ---- Viewports ----
+
+    static VgRendererDX10* self_from_io() {
+        return get_current_context() ? static_cast<VgRendererDX10*>(get_platform_io().renderer_user_data) : nullptr;
+    }
+
+    void uninstall_viewport_callbacks() {
+        if (!get_current_context() || get_platform_io().renderer_user_data != this) return;
+        VgPlatformIO& io = get_platform_io();
+        for (VgViewport* vp : get_viewports())
+            if (vp != get_main_viewport() && vp->renderer_user_data) vp_destroy(vp);
+        io.renderer_user_data = nullptr;
+        io.renderer_create_window = nullptr;
+        io.renderer_destroy_window = nullptr;
+        io.renderer_set_window_size = nullptr;
+        io.renderer_render_window = nullptr;
+        io.renderer_swap_buffers = nullptr;
+    }
+
+    static bool create_viewport_rtv(VgRendererDX10* self, ViewportData& d) {
+        ID3D10Texture2D* back = nullptr;
+        if (!d.swap || FAILED(d.swap->GetBuffer(0, __uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&back))) || !back) return false;
+        const HRESULT hr = self->device_->CreateRenderTargetView(back, nullptr, &d.rtv);
+        back->Release();
+        if (FAILED(hr)) { d.rtv = nullptr; return false; }
+        return true;
+    }
+
+    static void vp_create(VgViewport* vp) {
+        VgRendererDX10* self = self_from_io();
+        if (!self || !vp || !self->device_) return;
+        HWND hwnd = static_cast<HWND>(vp->platform_handle_raw ? vp->platform_handle_raw : vp->platform_handle);
+        if (!hwnd) return;
+        IDXGIDevice* dxgi_device = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory* factory = nullptr;
+        auto* d = new ViewportData();
+        if (SUCCEEDED(self->device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device))) &&
+            SUCCEEDED(dxgi_device->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory)))) {
+            DXGI_SWAP_CHAIN_DESC sd{};
+            sd.BufferDesc.Width = static_cast<UINT>(std::max(vp->size.x, 1.0f));
+            sd.BufferDesc.Height = static_cast<UINT>(std::max(vp->size.y, 1.0f));
+            sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 1;
+            sd.OutputWindow = hwnd;
+            sd.Windowed = TRUE;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            if (FAILED(factory->CreateSwapChain(self->device_, &sd, &d->swap))) d->swap = nullptr;
+        }
+        dx10_detail::safe_release(factory);
+        dx10_detail::safe_release(adapter);
+        dx10_detail::safe_release(dxgi_device);
+        if (d->swap) create_viewport_rtv(self, *d);
+        vp->renderer_user_data = d;
+    }
+
+    static void vp_destroy(VgViewport* vp) {
+        if (!vp) return;
+        if (auto* d = static_cast<ViewportData*>(vp->renderer_user_data)) {
+            dx10_detail::safe_release(d->rtv);
+            dx10_detail::safe_release(d->swap);
+            delete d;
+        }
+        vp->renderer_user_data = nullptr;
+    }
+
+    static void vp_set_size(VgViewport* vp, VgVec2 size) {
+        VgRendererDX10* self = self_from_io();
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (!self || !d || !d->swap) return;
+        dx10_detail::safe_release(d->rtv);
+        if (SUCCEEDED(d->swap->ResizeBuffers(0, static_cast<UINT>(std::max(size.x, 1.0f)), static_cast<UINT>(std::max(size.y, 1.0f)),
+                                              DXGI_FORMAT_UNKNOWN, 0)))
+            create_viewport_rtv(self, *d);
+    }
+
+    static void vp_render(VgViewport* vp, void*) {
+        VgRendererDX10* self = self_from_io();
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (!self || !d || !d->rtv || !vp->draw_data || !self->device_) return;
+        ID3D10RenderTargetView* last_rtv = nullptr;
+        ID3D10DepthStencilView* last_dsv = nullptr;
+        self->device_->OMGetRenderTargets(1, &last_rtv, &last_dsv);
+        self->device_->OMSetRenderTargets(1, &d->rtv, nullptr);
+        if (!has_flag(vp->flags, VgViewportFlags::NoRendererClear)) {
+            const float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            self->device_->ClearRenderTargetView(d->rtv, clear);
+        }
+        self->render_draw_data(*vp->draw_data);
+        self->device_->OMSetRenderTargets(1, &last_rtv, last_dsv);
+        dx10_detail::safe_release(last_rtv);
+        dx10_detail::safe_release(last_dsv);
+    }
+
+    static void vp_swap(VgViewport* vp, void*) {
+        auto* d = vp ? static_cast<ViewportData*>(vp->renderer_user_data) : nullptr;
+        if (d && d->swap) (void)d->swap->Present(0, 0);
+    }
+
+    ID3D10Device*             pending_device_ = nullptr;
+    ID3D10Device*             device_ = nullptr;
+    ID3D10Buffer*             vb_ = nullptr;
+    ID3D10Buffer*             ib_ = nullptr;
+    u32                       vb_size_ = 0, ib_size_ = 0;
+    ID3D10VertexShader*       vs_ = nullptr;
+    ID3D10PixelShader*        ps_ = nullptr;
+    ID3D10InputLayout*        layout_ = nullptr;
+    ID3D10Buffer*             cb_ = nullptr;
+    ID3D10BlendState*         blend_ = nullptr;
+    ID3D10RasterizerState*    raster_ = nullptr;
+    ID3D10DepthStencilState*  depth_ = nullptr;
+    ID3D10SamplerState*       sampler_linear_ = nullptr;
+    ID3D10SamplerState*       sampler_nearest_ = nullptr;
+    VgSamplerFilter           filter_ = VgSamplerFilter::Linear;
+    VgBlurDX10                blur_;
+    bool                      blur_enabled_ = true;
+    u64                       blurs_drawn_ = 0;
+    u64                       next_id_ = 1;
+    mutable usize             last_lookup_ = 0;
+    std::vector<TextureEntry> textures_;
+};
+
+static_assert(VgRendererConcept<VgRendererDX10>, "VgRendererDX10 must satisfy VgRendererConcept");
+
+} // namespace vg

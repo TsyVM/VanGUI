@@ -1,0 +1,145 @@
+// =============================================================================
+// VanGUI 2.0 — SDL_Renderer (SDL3) Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_sdlrenderer3. Draws through SDL3's 2D
+// renderer (SDL_RenderGeometryRaw), so it runs wherever SDL_Renderer does:
+// Direct3D, Metal, OpenGL, Vulkan, the SDL GPU API or SDL's software
+// rasterizer. No shaders or graphics-API code of its own.
+//
+//   vg::VgRendererSDLRenderer3 r;
+//   r.renderer = my_sdl_renderer;   r.init();
+//   ... vg::render(); r.render_draw_data(*vg::get_draw_data()); SDL_RenderPresent(my_sdl_renderer);
+//
+// Backdrop blur is not available through SDL_Renderer: blur commands show
+// their tint only. Header-style; satisfies VgRendererConcept.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+
+#if defined(VG_HAS_SDLRENDERER3) || defined(VG_HAS_SDL3) || defined(VG_BACKEND_SDLRENDERER3)
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <unordered_set>
+#include <vector>
+
+namespace vg {
+
+class VgRendererSDLRenderer3 {
+public:
+    /// The SDL renderer to draw with. Must be set before init().
+    SDL_Renderer* renderer = nullptr;
+
+    bool init() { return renderer != nullptr; }
+
+    void shutdown() {
+        for (SDL_Texture* t : textures_) SDL_DestroyTexture(t);
+        textures_.clear();
+    }
+
+    void new_frame() {}
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!renderer || !pixels || width == 0 || height == 0 || width > 16384 || height > 16384) return VgTextureID::None;
+        SDL_Texture* t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                                           static_cast<int>(width), static_cast<int>(height));
+        if (!t) { debug_log("sdlrenderer3: SDL_CreateTexture failed: %s", SDL_GetError()); return VgTextureID::None; }
+        SDL_UpdateTexture(t, nullptr, pixels, static_cast<int>(width * 4));
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
+        textures_.insert(t);
+        return static_cast<VgTextureID>(reinterpret_cast<std::uintptr_t>(t));
+    }
+
+    void destroy_texture(VgTextureID id) {
+        auto* t = reinterpret_cast<SDL_Texture*>(static_cast<std::uintptr_t>(static_cast<u64>(id)));
+        if (t && textures_.erase(t)) SDL_DestroyTexture(t);   // only ours, each once
+    }
+
+    void render_draw_data(const VgDrawData& dd) {
+        if (!renderer) return;
+        // A renderer with its own scale (SDL_SetRenderScale) already maps
+        // window units to pixels; otherwise apply the framebuffer scale.
+        float rsx = 1.0f, rsy = 1.0f;
+        SDL_GetRenderScale(renderer, &rsx, &rsy);
+        const VgVec2 scale{rsx == 1.0f ? dd.framebuffer_scale.x : 1.0f, rsy == 1.0f ? dd.framebuffer_scale.y : 1.0f};
+        const f32 fb_w = dd.display_size.x * scale.x, fb_h = dd.display_size.y * scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+
+        SDL_Rect old_viewport{}, old_clip{};
+        const bool viewport_set = SDL_RenderViewportSet(renderer);
+        const bool clip_set = SDL_RenderClipEnabled(renderer);
+        SDL_GetRenderViewport(renderer, &old_viewport);
+        SDL_GetRenderClipRect(renderer, &old_clip);
+        setup_render_state();
+
+        const VgVec2 off = dd.display_pos;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            if (vtx.empty() || idx.empty()) continue;
+            bool nearest = false;   // VgDrawList::add_sampler_filter; every list starts linear
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                    nearest = filter == VgSamplerFilter::Nearest;
+                    continue;
+                }
+                if (VgDrawList::is_blur_command(cmd) && !run_blur_handler(*list, cmd)) continue;   // tint only, or set_blur_handler()
+                if (cmd.callback) { cmd.callback(cmd, cmd.user_data); setup_render_state(); continue; }
+                if (cmd.elem_count == 0 || static_cast<usize>(cmd.idx_offset) + cmd.elem_count > idx.size()) continue;
+                if (cmd.vtx_offset >= vtx.size()) continue;
+                const f32 x0 = std::max((cmd.clip_rect.min.x - off.x) * scale.x, 0.0f);
+                const f32 y0 = std::max((cmd.clip_rect.min.y - off.y) * scale.y, 0.0f);
+                const f32 x1 = std::min((cmd.clip_rect.max.x - off.x) * scale.x, fb_w);
+                const f32 y1 = std::min((cmd.clip_rect.max.y - off.y) * scale.y, fb_h);
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                const SDL_Rect r{static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1 - x0), static_cast<int>(y1 - y0)};
+                SDL_SetRenderClipRect(renderer, &r);
+
+                const VgDrawVert* base = vtx.data() + cmd.vtx_offset;
+                const usize count = vtx.size() - cmd.vtx_offset;
+                // SDL3 takes float colours: convert this command's vertices once.
+                colors_.resize(count);
+                for (usize i = 0; i < count; ++i) {
+                    const u8* c = reinterpret_cast<const u8*>(&base[i]) + offsetof(VgDrawVert, col);
+                    colors_[i] = {c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3] / 255.0f};
+                }
+                const char* bytes = reinterpret_cast<const char*>(base);
+                auto* tex = reinterpret_cast<SDL_Texture*>(static_cast<std::uintptr_t>(static_cast<u64>(cmd.texture_id)));
+                if (tex && nearest) SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);   // our textures are linear
+                SDL_RenderGeometryRaw(renderer, tex,
+                                      reinterpret_cast<const float*>(bytes + offsetof(VgDrawVert, pos)), static_cast<int>(sizeof(VgDrawVert)),
+                                      colors_.data(), static_cast<int>(sizeof(SDL_FColor)),
+                                      reinterpret_cast<const float*>(bytes + offsetof(VgDrawVert, uv)), static_cast<int>(sizeof(VgDrawVert)),
+                                      static_cast<int>(count), idx.data() + cmd.idx_offset, static_cast<int>(cmd.elem_count),
+                                      static_cast<int>(sizeof(VgDrawIdx)));
+                if (tex && nearest) SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+            }
+        }
+        SDL_SetRenderViewport(renderer, viewport_set ? &old_viewport : nullptr);
+        SDL_SetRenderClipRect(renderer, clip_set ? &old_clip : nullptr);
+    }
+
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size(); }
+
+private:
+    void setup_render_state() {
+        SDL_SetRenderViewport(renderer, nullptr);
+        SDL_SetRenderClipRect(renderer, nullptr);
+    }
+
+    std::unordered_set<SDL_Texture*> textures_;
+    std::vector<SDL_FColor>          colors_;
+};
+
+static_assert(VgRendererConcept<VgRendererSDLRenderer3>, "VgRendererSDLRenderer3 must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_SDL3 || VG_BACKEND_SDLRENDERER3

@@ -1,0 +1,232 @@
+// =============================================================================
+// VanGUI 2.0 — GLUT / freeglut Platform Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_glut. Satisfies VgPlatformConcept.
+// GLUT has a single global window/callback state, so one VgPlatformGLUT is
+// active at a time. Pair it with VgRendererOpenGL2 (or OpenGL3 with a core
+// context from freeglut's glutInitContextVersion).
+//
+//   glutInit(&argc, argv); glutCreateWindow("App");
+//   vg::VgPlatformGLUT platform; platform.init();          // installs the callbacks
+//   glutDisplayFunc(frame);  glutMainLoop();
+//   void frame() {
+//       platform.new_frame();
+//       vg::set_display_size(platform.get_display_size());
+//       vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+//       vg::feed_events(platform.poll_events());
+//       vg::new_frame(); ... vg::render(); renderer.render_draw_data(*vg::get_draw_data());
+//       glutSwapBuffers(); glutPostRedisplay();
+//   }
+//
+// Limitations inherited from GLUT: no clipboard (kept in-process), no cursor
+// shapes beyond GLUT's set, mouse wheel only with freeglut.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_platform.h"
+
+#if defined(VG_HAS_GLUT) || defined(VG_BACKEND_GLUT)
+
+#define GL_SILENCE_DEPRECATION
+#if defined(__APPLE__)
+#include <GLUT/glut.h>
+#else
+#include <GL/freeglut.h>
+#endif
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vg {
+
+class VgPlatformGLUT {
+public:
+    /// false: no callbacks are installed; forward GLUT's yourself to the on_* members.
+    bool install_callbacks = true;
+
+    bool init() {
+        if (active_ && active_ != this) return false;     // GLUT state is global: one instance
+        active_ = this;
+        if (install_callbacks) {
+            glutReshapeFunc([](int w, int h) { if (active_) active_->on_reshape(w, h); });
+            glutMotionFunc([](int x, int y) { if (active_) active_->on_motion(x, y); });
+            glutPassiveMotionFunc([](int x, int y) { if (active_) active_->on_motion(x, y); });
+            glutMouseFunc([](int b, int s, int x, int y) { if (active_) active_->on_mouse(b, s, x, y); });
+#if defined(__FREEGLUT_EXT_H__) || defined(FREEGLUT)
+            glutMouseWheelFunc([](int b, int d, int x, int y) { if (active_) active_->on_wheel(b, d, x, y); });
+            glutEntryFunc([](int state) { if (active_) active_->on_entry(state); });
+#endif
+            glutKeyboardFunc([](unsigned char c, int x, int y) { if (active_) active_->on_keyboard(c, x, y); });
+            glutKeyboardUpFunc([](unsigned char c, int x, int y) { if (active_) active_->on_keyboard_up(c, x, y); });
+            glutSpecialFunc([](int k, int x, int y) { if (active_) active_->on_special(k, x, y); });
+            glutSpecialUpFunc([](int k, int x, int y) { if (active_) active_->on_special_up(k, x, y); });
+        }
+        display_ = {static_cast<f32>(glutGet(GLUT_WINDOW_WIDTH)), static_cast<f32>(glutGet(GLUT_WINDOW_HEIGHT))};
+        return true;
+    }
+
+    void shutdown() {
+        if (active_ != this) return;
+        if (install_callbacks) {
+            glutReshapeFunc(nullptr);
+            glutMotionFunc(nullptr);
+            glutPassiveMotionFunc(nullptr);
+            glutMouseFunc(nullptr);
+#if defined(__FREEGLUT_EXT_H__) || defined(FREEGLUT)
+            glutMouseWheelFunc(nullptr);
+            glutEntryFunc(nullptr);
+#endif
+            glutKeyboardFunc(nullptr);
+            glutKeyboardUpFunc(nullptr);
+            glutSpecialFunc(nullptr);
+            glutSpecialUpFunc(nullptr);
+        }
+        active_ = nullptr;
+    }
+
+    void new_frame() {
+        events_.clear();
+        if (get_current_context())   // what this backend provides
+            get_config().backend_flags = get_config().backend_flags | VgBackendFlags::HasMouseCursors;
+    }
+    std::span<const VgEvent> poll_events() { return events_; }   // GLUT delivers events through its main loop
+    VgVec2 get_display_size() { return display_; }
+    VgVec2 get_framebuffer_scale() { return {1.0f, 1.0f}; }
+    f64 get_time_seconds() { return static_cast<f64>(glutGet(GLUT_ELAPSED_TIME)) / 1000.0; }
+
+    void set_cursor(VgMouseCursor cursor) {
+        if (!backend_may_change_cursor()) return;      // VgConfigFlags::NoMouseCursorChange
+        if (cursor == current_cursor_) return;
+        current_cursor_ = cursor;
+        int c = GLUT_CURSOR_LEFT_ARROW;
+        switch (cursor) {
+            case VgMouseCursor::None:       c = GLUT_CURSOR_NONE; break;
+            case VgMouseCursor::TextInput:  c = GLUT_CURSOR_TEXT; break;
+            case VgMouseCursor::ResizeNS:   c = GLUT_CURSOR_UP_DOWN; break;
+            case VgMouseCursor::ResizeEW:   c = GLUT_CURSOR_LEFT_RIGHT; break;
+            case VgMouseCursor::ResizeNWSE: c = GLUT_CURSOR_BOTTOM_RIGHT_CORNER; break;
+            case VgMouseCursor::ResizeNESW: c = GLUT_CURSOR_BOTTOM_LEFT_CORNER; break;
+            case VgMouseCursor::Move:       c = GLUT_CURSOR_CROSSHAIR; break;
+            case VgMouseCursor::Hand:       c = GLUT_CURSOR_INFO; break;
+            case VgMouseCursor::NotAllowed: c = GLUT_CURSOR_DESTROY; break;
+            case VgMouseCursor::Wait:
+            case VgMouseCursor::Progress:   c = GLUT_CURSOR_WAIT; break;
+            default: break;
+        }
+        glutSetCursor(c);
+    }
+    void set_clipboard_text(std::string_view text) { clipboard_.assign(text.substr(0, 1u << 24)); }
+    std::string_view get_clipboard_text() { return clipboard_; }
+
+    // -- GLUT callbacks (public so apps with install_callbacks=false can forward) --
+    void on_reshape(int w, int h) {
+        display_ = {static_cast<f32>(w > 0 ? w : 0), static_cast<f32>(h > 0 ? h : 0)};
+        events_.push_back(VgEvent::make_resize(display_.x, display_.y));
+    }
+    void on_motion(int x, int y) { events_.push_back(VgEvent::make_mouse_move(static_cast<f32>(x), static_cast<f32>(y))); }
+    void on_entry(int state) {
+#if defined(GLUT_LEFT)
+        if (state == GLUT_LEFT) events_.push_back(VgEvent::make_mouse_move(-3.4e38f, -3.4e38f));
+#else
+        (void)state;
+#endif
+    }
+    void on_mouse(int button, int state, int x, int y) {
+        on_motion(x, y);
+        VgMouseButton b;
+        if (button == GLUT_LEFT_BUTTON) b = VgMouseButton::Left;
+        else if (button == GLUT_RIGHT_BUTTON) b = VgMouseButton::Right;
+        else if (button == GLUT_MIDDLE_BUTTON) b = VgMouseButton::Middle;
+        else if (button == 3 || button == 4) {             // classic GLUT reports the wheel as buttons 3/4
+            if (state == GLUT_DOWN) events_.push_back(VgEvent::make_mouse_wheel(0.0f, button == 3 ? 1.0f : -1.0f));
+            return;
+        } else return;
+        if (state == GLUT_DOWN || state == GLUT_UP) events_.push_back(VgEvent::make_mouse_button(b, state == GLUT_DOWN));
+    }
+    void on_wheel(int, int dir, int x, int y) {
+        on_motion(x, y);
+        if (dir != 0) events_.push_back(VgEvent::make_mouse_wheel(0.0f, dir > 0 ? 1.0f : -1.0f));
+    }
+    void on_keyboard(unsigned char c, int, int) {
+        const VgModFlags mods = current_mods();
+        // GLUT turns Ctrl+letter into control characters (1..26): recover the letter.
+        unsigned char k = c;
+        if (has_flag(mods, VgModFlags::Ctrl) && c >= 1 && c <= 26) k = static_cast<unsigned char>('a' + c - 1);
+        else if (c >= 32 && c != 127) events_.push_back(VgEvent::make_char(c));
+        push_key(map_ascii(k), true, mods);
+    }
+    void on_keyboard_up(unsigned char c, int, int) {
+        const VgModFlags mods = current_mods();
+        unsigned char k = c;
+        if (has_flag(mods, VgModFlags::Ctrl) && c >= 1 && c <= 26) k = static_cast<unsigned char>('a' + c - 1);
+        push_key(map_ascii(k), false, mods);
+    }
+    void on_special(int key, int, int) { push_key(map_special(key), true, current_mods()); }
+    void on_special_up(int key, int, int) { push_key(map_special(key), false, current_mods()); }
+
+private:
+    static inline VgPlatformGLUT* active_ = nullptr;
+    std::vector<VgEvent> events_;
+    std::string          clipboard_;
+    VgVec2               display_{};
+    VgMouseCursor        current_cursor_ = VgMouseCursor::Arrow;
+
+    void push_key(VgKey k, bool down, VgModFlags mods) {
+        if (k != VgKey::None && events_.size() < 4096) events_.push_back(VgEvent::make_key(k, down, mods));
+    }
+
+    /// glutGetModifiers() is only valid inside input callbacks (where this is called).
+    static VgModFlags current_mods() {
+        const int m = glutGetModifiers();
+        VgModFlags f = VgModFlags::None;
+        if (m & GLUT_ACTIVE_SHIFT) f |= VgModFlags::Shift;
+        if (m & GLUT_ACTIVE_CTRL)  f |= VgModFlags::Ctrl;
+        if (m & GLUT_ACTIVE_ALT)   f |= VgModFlags::Alt;
+        return f;
+    }
+
+    static VgKey map_ascii(unsigned char c) noexcept {
+        if (c >= 'a' && c <= 'z') return static_cast<VgKey>(static_cast<u32>(VgKey::A) + static_cast<u32>(c - 'a'));
+        if (c >= 'A' && c <= 'Z') return static_cast<VgKey>(static_cast<u32>(VgKey::A) + static_cast<u32>(c - 'A'));
+        if (c >= '0' && c <= '9') return static_cast<VgKey>(static_cast<u32>(VgKey::Num0) + static_cast<u32>(c - '0'));
+        switch (c) {
+            case '\t': return VgKey::Tab;          case 127: return VgKey::Delete;
+            case 8:    return VgKey::Backspace;    case ' ': return VgKey::Space;
+            case 13:   return VgKey::Enter;        case 27:  return VgKey::Escape;
+            case '\'': return VgKey::Apostrophe;   case ',': return VgKey::Comma;
+            case '-':  return VgKey::Minus;        case '.': return VgKey::Period;
+            case '/':  return VgKey::Slash;        case ';': return VgKey::Semicolon;
+            case '=':  return VgKey::Equal;        case '[': return VgKey::LeftBracket;
+            case '\\': return VgKey::Backslash;    case ']': return VgKey::RightBracket;
+            case '`':  return VgKey::GraveAccent;  case '*': return VgKey::KpMultiply;
+            case '+':  return VgKey::KpAdd;
+            default:   return VgKey::None;
+        }
+    }
+
+    static VgKey map_special(int key) noexcept {
+        if (key >= GLUT_KEY_F1 && key <= GLUT_KEY_F12) return static_cast<VgKey>(static_cast<u32>(VgKey::F1) + static_cast<u32>(key - GLUT_KEY_F1));
+        switch (key) {
+            case GLUT_KEY_LEFT: return VgKey::LeftArrow;      case GLUT_KEY_RIGHT: return VgKey::RightArrow;
+            case GLUT_KEY_UP: return VgKey::UpArrow;          case GLUT_KEY_DOWN: return VgKey::DownArrow;
+            case GLUT_KEY_PAGE_UP: return VgKey::PageUp;      case GLUT_KEY_PAGE_DOWN: return VgKey::PageDown;
+            case GLUT_KEY_HOME: return VgKey::Home;           case GLUT_KEY_END: return VgKey::End;
+            case GLUT_KEY_INSERT: return VgKey::Insert;
+            // freeglut extensions (0x6D..0x75)
+            case 0x006D: return VgKey::NumLock;
+            case 0x0070: return VgKey::LeftShift;             case 0x0071: return VgKey::RightShift;
+            case 0x0072: return VgKey::LeftControl;           case 0x0073: return VgKey::RightControl;
+            case 0x0074: return VgKey::LeftAlt;               case 0x0075: return VgKey::RightAlt;
+            default: return VgKey::None;
+        }
+    }
+};
+
+static_assert(VgPlatformConcept<VgPlatformGLUT>, "VgPlatformGLUT must satisfy VgPlatformConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_GLUT || VG_BACKEND_GLUT

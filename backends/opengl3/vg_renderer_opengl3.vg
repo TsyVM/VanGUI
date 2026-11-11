@@ -1,0 +1,788 @@
+// =============================================================================
+// VanGUI 2.0 — OpenGL 3.x Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Satisfies VgRendererConcept for OpenGL 3.0+ (core or compatibility) and
+// OpenGL ES 3.0+. One VAO/VBO/EBO and one shader program; no GL 3.2+ calls
+// (indices are already absolute, so plain glDrawElements is enough).
+//
+// Loading: by default the bundled loader (vg_gl3_loader.h) resolves the GL
+// entry points through `get_proc_address`, which the app sets before init()
+// (SDL_GL_GetProcAddress, glfwGetProcAddress, eglGetProcAddress, ...). Apps
+// with their own loader define VG_GL_LOADER_INCLUDED and include it first.
+//
+// Header-style: every member is defined in the class, so including this file
+// in several translation units (or also linking vangui_backend_opengl3) does
+// not duplicate symbols.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+#include "vangui/draw/vg_blur.h"
+
+#if defined(VG_HAS_OPENGL3) || defined(VG_BACKEND_OPENGL3)
+
+#ifndef VG_GL_LOADER_INCLUDED
+#include "vg_gl3_loader.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace vg {
+
+namespace gl3_detail {
+
+#ifndef VG_GL_LOADER_INCLUDED
+using namespace vg::gl;
+#endif
+
+inline constexpr const char* k_vertex_shader_glsl_130 = R"(#version 130
+uniform mat4 ProjMtx;
+in vec2 Position;
+in vec2 UV;
+in vec4 Color;
+out vec2 Frag_UV;
+out vec4 Frag_Color;
+void main() {
+    Frag_UV = UV;
+    Frag_Color = Color;
+    gl_Position = ProjMtx * vec4(Position.xy, 0.0, 1.0);
+}
+)";
+
+inline constexpr const char* k_fragment_shader_glsl_130 = R"(#version 130
+uniform sampler2D Texture;
+in vec2 Frag_UV;
+in vec4 Frag_Color;
+out vec4 Out_Color;
+void main() {
+    Out_Color = Frag_Color * texture(Texture, Frag_UV.st);
+}
+)";
+
+inline constexpr const char* k_vertex_shader_glsl_300es = R"(#version 300 es
+precision highp float;
+uniform mat4 ProjMtx;
+layout(location = 0) in vec2 Position;
+layout(location = 1) in vec2 UV;
+layout(location = 2) in vec4 Color;
+out vec2 Frag_UV;
+out vec4 Frag_Color;
+void main() {
+    Frag_UV = UV;
+    Frag_Color = Color;
+    gl_Position = ProjMtx * vec4(Position.xy, 0.0, 1.0);
+}
+)";
+
+inline constexpr const char* k_fragment_shader_glsl_300es = R"(#version 300 es
+precision mediump float;
+uniform sampler2D Texture;
+in vec2 Frag_UV;
+in vec4 Frag_Color;
+layout(location = 0) out vec4 Out_Color;
+void main() {
+    Out_Color = Frag_Color * texture(Texture, Frag_UV.st);
+}
+)";
+
+// ---- Backdrop blur shaders (port of 1.x vangui_impl_opengl3_blur.cpp) ------
+// A fullscreen triangle from gl_VertexID; no vertex buffers.
+inline constexpr const char* k_blur_vertex = R"(
+out vec2 v_uv;
+void main() {
+    vec2 uv = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_uv = uv;
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+inline constexpr const char* k_blur_common = R"(
+#ifdef GL_ES
+precision highp float;
+#endif
+in vec2 v_uv;
+out vec4 o_color;
+uniform sampler2D u_tex;
+uniform vec4 u_step;     // xy: one texel along the pass; zw: down-pass tap offset
+uniform vec4 u_scale;    // xy: output uv -> source uv; zw: largest source uv to sample
+uniform vec4 u_rect;     // panel, top-down framebuffer px (x0, y0, x1, y1)
+uniform vec4 u_region;   // copied region's GL origin; zw: framebuffer px -> blurred uv
+uniform vec4 u_misc;     // x: rounding px, y: saturation, z: taps, w: framebuffer height
+uniform vec4 u_taps[12]; // x: offset (texels), y: weight
+vec4 Fetch(vec2 uv) { return texture(u_tex, min(uv, u_scale.zw)); }
+)";
+
+inline constexpr const char* k_blur_down = R"(
+void main() {
+    vec2 uv = v_uv * u_scale.xy, d = u_step.zw;
+    o_color = 0.25 * (Fetch(uv + vec2(-d.x, -d.y)) + Fetch(uv + vec2(d.x, -d.y)) +
+                      Fetch(uv + vec2(-d.x,  d.y)) + Fetch(uv + vec2(d.x,  d.y)));
+}
+)";
+
+inline constexpr const char* k_blur_blur = R"(
+void main() {
+    vec2 uv = v_uv * u_scale.xy;
+    vec4 c = Fetch(uv) * u_taps[0].y;
+    int n = int(u_misc.z);
+    for (int k = 1; k < 12; ++k) {
+        if (k < n) {
+            vec2 o = u_step.xy * u_taps[k].x;
+            c += (Fetch(uv + o) + Fetch(uv - o)) * u_taps[k].y;
+        }
+    }
+    o_color = c;
+}
+)";
+
+inline constexpr const char* k_blur_composite = R"(
+void main() {
+    vec2 frag = gl_FragCoord.xy;
+    vec3 c = Fetch((frag - u_region.xy) * u_region.zw).rgb;
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(l), c, u_misc.y);
+    vec2 p = vec2(frag.x, u_misc.w - frag.y);
+    vec2 halfsz = (u_rect.zw - u_rect.xy) * 0.5;
+    vec2 centre = (u_rect.xy + u_rect.zw) * 0.5;
+    float r = min(u_misc.x, min(halfsz.x, halfsz.y));
+    vec2 q = abs(p - centre) - (halfsz - r);
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    o_color = vec4(clamp(c, 0.0, 1.0), clamp(0.5 - d, 0.0, 1.0));
+}
+)";
+
+/// Saves and restores the GL state the renderer touches, so VanGUI can be
+/// drawn in the middle of an application's own rendering.
+struct StateBackup {
+    GLint program = 0, texture = 0, active_texture = 0, array_buffer = 0, vertex_array = 0;
+    GLint viewport[4]{}, scissor_box[4]{};
+    GLint blend_src_rgb = 0, blend_dst_rgb = 0, blend_src_alpha = 0, blend_dst_alpha = 0;
+    GLint blend_eq_rgb = 0, blend_eq_alpha = 0, unpack_alignment = 4;
+    GLboolean blend = 0, cull_face = 0, depth_test = 0, stencil_test = 0, scissor_test = 0;
+
+    void save() {
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active_texture);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vertex_array);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetIntegerv(GL_SCISSOR_BOX, scissor_box);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &blend_src_rgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &blend_dst_rgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend_src_alpha);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &blend_dst_alpha);
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &blend_eq_rgb);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blend_eq_alpha);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack_alignment);
+        blend = glIsEnabled(GL_BLEND);
+        cull_face = glIsEnabled(GL_CULL_FACE);
+        depth_test = glIsEnabled(GL_DEPTH_TEST);
+        stencil_test = glIsEnabled(GL_STENCIL_TEST);
+        scissor_test = glIsEnabled(GL_SCISSOR_TEST);
+    }
+
+    void restore() const {
+        auto u = [](GLint v) { return static_cast<GLuint>(v); };
+        auto e = [](GLint v) { return static_cast<GLenum>(v); };
+        glUseProgram(u(program));
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, u(texture));     // unit 0, which save() read
+        glActiveTexture(e(active_texture));
+        glBindVertexArray(u(vertex_array));
+        glBindBuffer(GL_ARRAY_BUFFER, u(array_buffer));
+        glBlendEquationSeparate(e(blend_eq_rgb), e(blend_eq_alpha));
+        glBlendFuncSeparate(e(blend_src_rgb), e(blend_dst_rgb), e(blend_src_alpha), e(blend_dst_alpha));
+        auto set = [](GLenum cap, GLboolean on) { if (on) glEnable(cap); else glDisable(cap); };
+        set(GL_BLEND, blend);
+        set(GL_CULL_FACE, cull_face);
+        set(GL_DEPTH_TEST, depth_test);
+        set(GL_STENCIL_TEST, stencil_test);
+        set(GL_SCISSOR_TEST, scissor_test);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment);
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glScissor(scissor_box[0], scissor_box[1], scissor_box[2], scissor_box[3]);
+    }
+};
+
+} // namespace gl3_detail
+
+class VgRendererOpenGL3 {
+public:
+    /// Set before init() when the bundled loader is used.
+    void* (*get_proc_address)(const char* name) = nullptr;
+    bool use_es3 = false;   // true for OpenGL ES 3.0 / WebGL 2
+
+    bool init() {
+        using namespace gl3_detail;
+#ifndef VG_GL_LOADER_INCLUDED
+        const int missing = vg::gl::load(get_proc_address);
+        if (missing != 0) {
+            debug_log("opengl3: %d GL entry points missing (set get_proc_address before init())", missing);
+            return false;
+        }
+#endif
+        return create_device_objects();
+    }
+
+    void shutdown() {
+        using namespace gl3_detail;
+        if (get_current_context() && get_platform_io().renderer_user_data == this) {
+            get_platform_io().renderer_user_data = nullptr;
+            get_platform_io().renderer_render_window = nullptr;
+        }
+        destroy_device_objects();
+        for (GLuint tex : textures_) glDeleteTextures(1, &tex);
+        textures_.clear();
+    }
+
+    void new_frame() {
+        blurs_drawn_ = 0;
+        // Retry device creation at most once per second of frames after a
+        // failure, instead of recompiling shaders every frame.
+        if (!program_ && failed_frames_++ % 60 == 0) (void)create_device_objects();
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        using namespace gl3_detail;
+        if (!pixels || width == 0 || height == 0 || width > 16384 || height > 16384) return VgTextureID::None;
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        if (!tex) return VgTextureID::None;
+        GLint last_texture = 0, last_alignment = 4;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &last_texture);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &last_alignment);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(GL_LINEAR));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(GL_LINEAR));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(GL_RGBA), static_cast<GLsizei>(width),
+                     static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, last_alignment);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(last_texture));
+        textures_.push_back(tex);
+        return static_cast<VgTextureID>(tex);
+    }
+
+    void destroy_texture(VgTextureID tex_id) {
+        using namespace gl3_detail;
+        const GLuint tex = static_cast<GLuint>(static_cast<u64>(tex_id));
+        // Only textures this renderer created are deleted (never an id the
+        // application owns), and each exactly once.
+        const auto it = std::find(textures_.begin(), textures_.end(), tex);
+        if (tex == 0 || it == textures_.end()) return;
+        glDeleteTextures(1, &tex);
+        textures_.erase(it);
+    }
+
+    void render_draw_data(const VgDrawData& dd) {
+        using namespace gl3_detail;
+        if (!program_) return;
+        const f32 fb_w = dd.display_size.x * dd.framebuffer_scale.x;
+        const f32 fb_h = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+
+        StateBackup backup;
+        backup.save();
+        if (viewport_pass_) active_vao_ = make_temp_vao();
+        setup_render_state(dd, fb_w, fb_h);
+
+        const VgVec2 clip_off = dd.display_pos;
+        const VgVec2 clip_scale = dd.framebuffer_scale;
+        const GLenum idx_type = sizeof(VgDrawIdx) == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto vtx = list->vertices();
+            const auto idx = list->indices();
+            if (vtx.empty() || idx.empty()) continue;
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vtx.size() * sizeof(VgDrawVert)),
+                         vtx.data(), GL_STREAM_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idx.size() * sizeof(VgDrawIdx)),
+                         idx.data(), GL_STREAM_DRAW);
+
+            bool nearest = false;   // VgDrawList::add_sampler_filter; every list starts linear
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgSamplerFilter filter{}; VgDrawList::sampler_command(cmd, &filter)) {
+                    nearest = filter == VgSamplerFilter::Nearest;
+                    continue;
+                }
+                if (VgDrawList::is_blur_command(cmd)) {
+                    // Blur framebuffers belong to the main context: secondary windows show the tint.
+                    if (const VgBlurRequest* req = list->blur_request(cmd); req && blur_enabled_ && blur_ready_ && !viewport_pass_) {
+                        apply_blur(*req, dd, fb_w, fb_h);
+                        setup_render_state(dd, fb_w, fb_h);
+                    }
+                    continue;
+                }
+                if (cmd.callback) {
+                    cmd.callback(cmd, cmd.user_data);
+                    setup_render_state(dd, fb_w, fb_h);   // the callback may change any state
+                    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vtx.size() * sizeof(VgDrawVert)),
+                                 vtx.data(), GL_STREAM_DRAW);
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idx.size() * sizeof(VgDrawIdx)),
+                                 idx.data(), GL_STREAM_DRAW);
+                    continue;
+                }
+                if (cmd.elem_count == 0) continue;
+                if (static_cast<usize>(cmd.idx_offset) + cmd.elem_count > idx.size()) continue;   // corrupt command
+                const f32 x0 = std::clamp((cmd.clip_rect.min.x - clip_off.x) * clip_scale.x, 0.0f, fb_w);
+                const f32 y0 = std::clamp((cmd.clip_rect.min.y - clip_off.y) * clip_scale.y, 0.0f, fb_h);
+                const f32 x1 = std::clamp((cmd.clip_rect.max.x - clip_off.x) * clip_scale.x, 0.0f, fb_w);
+                const f32 y1 = std::clamp((cmd.clip_rect.max.y - clip_off.y) * clip_scale.y, 0.0f, fb_h);
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                // GL's scissor origin is bottom-left.
+                glScissor(static_cast<GLint>(x0), static_cast<GLint>(fb_h - y1),
+                          static_cast<GLsizei>(x1 - x0), static_cast<GLsizei>(y1 - y0));
+                glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(static_cast<u64>(cmd.texture_id)));
+                if (nearest) {   // our textures are linear; switch for this draw only
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(GL_NEAREST));
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(GL_NEAREST));
+                }
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(cmd.elem_count), idx_type,
+                               reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cmd.idx_offset) * sizeof(VgDrawIdx)));
+                if (nearest) {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(GL_LINEAR));
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(GL_LINEAR));
+                }
+            }
+        }
+        if (active_vao_) {
+            glBindVertexArray(0);
+            glDeleteVertexArrays(1, &active_vao_);
+            active_vao_ = 0;
+        }
+        backup.restore();
+    }
+
+    VG_NODISCARD bool ready() const noexcept { return program_ != 0; }
+
+    /// Installs the renderer half of multi-viewport. The platform backend must
+    /// create each viewport's GL context sharing objects with the main one and
+    /// make it current in platform_render_window (GLFW / SDL3 / Win32-WGL do).
+    void install_viewport_callbacks() {
+        if (!program_ || !get_current_context()) return;
+        VgPlatformIO& io = get_platform_io();
+        io.renderer_user_data = this;
+        io.renderer_render_window = &VgRendererOpenGL3::vp_render;
+    }
+    /// Backdrop blur needs framebuffer objects (GL 3.0 / ES 3.0). When they are
+    /// unavailable blur commands draw only their tint.
+    VG_NODISCARD bool blur_supported() const noexcept { return blur_ready_; }
+    void set_blur_enabled(bool on) noexcept { blur_enabled_ = on; }
+    VG_NODISCARD u64 blurs_drawn() const noexcept { return blurs_drawn_; }
+    VG_NODISCARD usize texture_count() const noexcept { return textures_.size(); }
+
+private:
+    using GLuint_ = unsigned int;
+    using GLint_ = int;
+
+    bool compile_shader(GLuint_& shader, unsigned int type, const char* source) {
+        using namespace gl3_detail;
+        shader = glCreateShader(type);
+        if (!shader) return false;
+        glShaderSource(shader, 1, &source, nullptr);
+        glCompileShader(shader);
+        GLint status = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+        if (status == static_cast<GLint>(GL_FALSE)) {
+            char log[1024] = {};
+            glGetShaderInfoLog(shader, static_cast<GLsizei>(sizeof(log) - 1), nullptr, log);
+            debug_log("opengl3: shader compile failed: %s", log);
+            glDeleteShader(shader);
+            shader = 0;
+            return false;
+        }
+        return true;
+    }
+
+    bool create_device_objects() {
+        using namespace gl3_detail;
+        destroy_device_objects();
+        const char* vs_src = use_es3 ? k_vertex_shader_glsl_300es : k_vertex_shader_glsl_130;
+        const char* fs_src = use_es3 ? k_fragment_shader_glsl_300es : k_fragment_shader_glsl_130;
+        GLuint vs = 0, fs = 0;
+        if (!compile_shader(vs, GL_VERTEX_SHADER, vs_src)) return false;
+        if (!compile_shader(fs, GL_FRAGMENT_SHADER, fs_src)) { glDeleteShader(vs); return false; }
+
+        program_ = glCreateProgram();
+        glAttachShader(program_, vs);
+        glAttachShader(program_, fs);
+        glLinkProgram(program_);
+        GLint linked = 0;
+        glGetProgramiv(program_, GL_LINK_STATUS, &linked);
+        glDetachShader(program_, vs);
+        glDetachShader(program_, fs);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        if (linked != static_cast<GLint>(GL_TRUE)) {
+            char log[1024] = {};
+            glGetProgramInfoLog(program_, static_cast<GLsizei>(sizeof(log) - 1), nullptr, log);
+            debug_log("opengl3: program link failed: %s", log);
+            glDeleteProgram(program_);
+            program_ = 0;
+            return false;
+        }
+
+        loc_tex_ = glGetUniformLocation(program_, "Texture");
+        loc_proj_ = glGetUniformLocation(program_, "ProjMtx");
+        const GLint pos = glGetAttribLocation(program_, "Position");
+        const GLint uv = glGetAttribLocation(program_, "UV");
+        const GLint col = glGetAttribLocation(program_, "Color");
+        attr_pos_ = pos; attr_uv_ = uv; attr_col_ = col;
+        if (pos < 0 || uv < 0 || col < 0) {
+            debug_log("opengl3: vertex attributes not found");
+            glDeleteProgram(program_);
+            program_ = 0;
+            return false;
+        }
+
+        GLint last_vao = 0, last_vbo = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &last_vao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &last_vbo);
+        glGenVertexArrays(1, &vao_);
+        glGenBuffers(1, &vbo_);
+        glGenBuffers(1, &ebo_);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);   // element binding is VAO state
+        const GLsizei stride = static_cast<GLsizei>(sizeof(VgDrawVert));
+        glEnableVertexAttribArray(static_cast<GLuint>(pos));
+        glEnableVertexAttribArray(static_cast<GLuint>(uv));
+        glEnableVertexAttribArray(static_cast<GLuint>(col));
+        glVertexAttribPointer(static_cast<GLuint>(pos), 2, GL_FLOAT, static_cast<GLboolean>(GL_FALSE), stride,
+                              reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0)));
+        glVertexAttribPointer(static_cast<GLuint>(uv), 2, GL_FLOAT, static_cast<GLboolean>(GL_FALSE), stride,
+                              reinterpret_cast<const void*>(static_cast<std::uintptr_t>(8)));
+        glVertexAttribPointer(static_cast<GLuint>(col), 4, GL_UNSIGNED_BYTE, static_cast<GLboolean>(GL_TRUE), stride,
+                              reinterpret_cast<const void*>(static_cast<std::uintptr_t>(16)));
+        glBindVertexArray(static_cast<GLuint>(last_vao));
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(last_vbo));
+        failed_frames_ = 0;
+        blur_ready_ = create_blur_objects();          // optional: failure only disables blur
+        return true;
+    }
+
+    // ---- Backdrop blur --------------------------------------------------------
+    struct BlurSurface { GLuint_ tex = 0, fbo = 0; i32 w = 0, h = 0; };
+
+    GLuint_ link_blur_program(GLuint_ vs, const char* body) {
+        using namespace gl3_detail;
+        const char* version = use_es3 ? "#version 300 es\n" : "#version 130\n";
+        const char* parts[3] = {version, k_blur_common, body};
+        const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        if (!fs) return 0;
+        glShaderSource(fs, 3, parts, nullptr);
+        glCompileShader(fs);
+        GLint ok = 0;
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+        if (ok != static_cast<GLint>(GL_TRUE)) {
+            char log[1024] = {};
+            glGetShaderInfoLog(fs, static_cast<GLsizei>(sizeof(log) - 1), nullptr, log);
+            debug_log("opengl3: blur shader failed: %s", log);
+            glDeleteShader(fs);
+            return 0;
+        }
+        const GLuint p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        glLinkProgram(p);
+        glDetachShader(p, vs);
+        glDetachShader(p, fs);
+        glDeleteShader(fs);
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (ok != static_cast<GLint>(GL_TRUE)) { glDeleteProgram(p); return 0; }
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "u_tex"), 0);
+        return p;
+    }
+
+    bool create_blur_objects() {
+        using namespace gl3_detail;
+#ifndef VG_GL_LOADER_INCLUDED
+        if (!vg::gl::blur_functions_loaded()) return false;
+#endif
+        GLint last_program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &last_program);
+        const char* version = use_es3 ? "#version 300 es\n" : "#version 130\n";
+        const char* vparts[2] = {version, k_blur_vertex};
+        const GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        bool ok = vs != 0;
+        if (ok) {
+            glShaderSource(vs, 2, vparts, nullptr);
+            glCompileShader(vs);
+            GLint st = 0;
+            glGetShaderiv(vs, GL_COMPILE_STATUS, &st);
+            ok = st == static_cast<GLint>(GL_TRUE);
+        }
+        if (ok) {
+            blur_down_ = link_blur_program(vs, k_blur_down);
+            blur_blur_ = link_blur_program(vs, k_blur_blur);
+            blur_comp_ = link_blur_program(vs, k_blur_composite);
+            ok = blur_down_ && blur_blur_ && blur_comp_;
+        }
+        if (vs) glDeleteShader(vs);
+        glUseProgram(static_cast<GLuint>(last_program));
+        if (ok) glGenVertexArrays(1, &blur_vao_);
+        if (!ok || !blur_vao_) { destroy_blur_objects(); return false; }
+        return true;
+    }
+
+    void release_surface(BlurSurface& s) {
+        using namespace gl3_detail;
+        if (s.fbo) glDeleteFramebuffers(1, &s.fbo);
+        if (s.tex) glDeleteTextures(1, &s.tex);
+        s = BlurSurface{};
+    }
+
+    void destroy_blur_objects() {
+        using namespace gl3_detail;
+        release_surface(blur_src_);
+        release_surface(blur_a_);
+        release_surface(blur_b_);
+        if (blur_down_) { glDeleteProgram(blur_down_); blur_down_ = 0; }
+        if (blur_blur_) { glDeleteProgram(blur_blur_); blur_blur_ = 0; }
+        if (blur_comp_) { glDeleteProgram(blur_comp_); blur_comp_ = 0; }
+        if (blur_vao_) { glDeleteVertexArrays(1, &blur_vao_); blur_vao_ = 0; }
+        blur_ready_ = false;
+    }
+
+    /// Grow `s` to at least w x h (never shrinks, so a steady UI stops allocating).
+    bool ensure_surface(BlurSurface& s, i32 w, i32 h, bool low_precision) {
+        using namespace gl3_detail;
+        if (s.tex && s.w >= w && s.h >= h) return true;
+        const i32 nw = std::max(s.w, w), nh = std::max(s.h, h);
+        if (nw > 16384 || nh > 16384) return false;
+        release_surface(s);
+        const bool half = low_precision && !use_es3;      // RGBA16F targets are an extension on ES 3.0
+        glGenTextures(1, &s.tex);
+        glBindTexture(GL_TEXTURE_2D, s.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(GL_LINEAR));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(GL_LINEAR));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(half ? GL_RGBA16F : GL_RGBA8), nw, nh, 0, GL_RGBA,
+                     half ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &s.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { release_surface(s); return false; }
+        s.w = nw;
+        s.h = nh;
+        return true;
+    }
+
+    void set4(GLuint_ prog, const char* name, f32 a, f32 b, f32 c, f32 d) {
+        using namespace gl3_detail;
+        const GLfloat v[4] = {a, b, c, d};
+        glUniform4fv(glGetUniformLocation(prog, name), 1, v);
+    }
+
+    void blur_pass(GLuint_ prog, const BlurSurface& src, const BlurSurface& dst, i32 w, i32 h) {
+        using namespace gl3_detail;
+        glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
+        glViewport(0, 0, w, h);
+        glUseProgram(prog);
+        glBindTexture(GL_TEXTURE_2D, src.tex);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    void apply_blur(const VgBlurRequest& req, const VgDrawData& dd, f32 fb_wf, f32 fb_hf) {
+        using namespace gl3_detail;
+        const i32 fb_w = static_cast<i32>(fb_wf), fb_h = static_cast<i32>(fb_hf);
+        blur::Pass pass;
+        if (!blur::make_pass(req, dd.display_pos, dd.framebuffer_scale, fb_w, fb_h, &pass)) return;
+        blur::Region rg;
+        if (!blur::region_for(pass.x0, pass.y0, pass.x1, pass.y1, blur::margin(pass.sigma), fb_w, fb_h, &rg)) return;
+        const i32 cx0 = static_cast<i32>(std::max(pass.cx0, std::floor(pass.x0)));
+        const i32 cy0 = static_cast<i32>(std::max(pass.cy0, std::floor(pass.y0)));
+        const i32 cx1 = static_cast<i32>(std::min(pass.cx1, std::ceil(pass.x1)));
+        const i32 cy1 = static_cast<i32>(std::min(pass.cy1, std::ceil(pass.y1)));
+        if (cx1 <= cx0 || cy1 <= cy0) return;
+
+        GLint draw_fbo = 0, read_fbo = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+        const i32 rw = rg.x1 - rg.x0, rh = rg.y1 - rg.y0;
+        const i32 f = blur::downsample(pass.sigma);
+        const i32 dw = (rw + f - 1) / f, dh = (rh + f - 1) / f;
+        const bool ok = ensure_surface(blur_src_, rw, rh, false) && ensure_surface(blur_a_, dw, dh, true) &&
+                        ensure_surface(blur_b_, dw, dh, true);
+        if (ok) {
+            // Copy the region out (the blit also resolves a multisampled framebuffer).
+            // Scissor clips blits, so it goes off first.
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(draw_fbo));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, blur_src_.fbo);
+            glBlitFramebuffer(rg.x0, fb_h - rg.y1, rg.x1, fb_h - rg.y0, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+            glBindVertexArray(blur_vao_);
+            glActiveTexture(GL_TEXTURE0);
+            GLint last_sampler = 0;
+#ifndef VG_GL_LOADER_INCLUDED
+            const bool samplers = vg::gl::glBindSampler != nullptr;
+#else
+            const bool samplers = true;
+#endif
+            if (samplers) { glGetIntegerv(GL_SAMPLER_BINDING, &last_sampler); glBindSampler(0, 0); }
+
+            const blur::Kernel k = blur::make_kernel(pass.sigma / static_cast<f32>(f));
+            GLfloat taps[blur::k_max_taps * 4] = {};
+            for (i32 i = 0; i < k.taps; ++i) { taps[i * 4] = k.offsets[i]; taps[i * 4 + 1] = k.weights[i]; }
+            const f32 aw = static_cast<f32>(blur_a_.w), ah = static_cast<f32>(blur_a_.h);
+            const f32 sw = static_cast<f32>(blur_src_.w), sh = static_cast<f32>(blur_src_.h);
+            const f32 dw_u = static_cast<f32>(dw) / aw, dh_u = static_cast<f32>(dh) / ah;
+            const f32 dw_max = (static_cast<f32>(dw) - 0.5f) / aw, dh_max = (static_cast<f32>(dh) - 0.5f) / ah;
+
+            // Down: region -> A at 1/f, each texel averaging its f x f block.
+            glUseProgram(blur_down_);
+            const f32 ff = static_cast<f32>(f);
+            set4(blur_down_, "u_step", 0.0f, 0.0f, f > 1 ? ff * 0.25f / sw : 0.0f, f > 1 ? ff * 0.25f / sh : 0.0f);
+            set4(blur_down_, "u_scale", ff * static_cast<f32>(dw) / sw, ff * static_cast<f32>(dh) / sh,
+                 (static_cast<f32>(rw) - 0.5f) / sw, (static_cast<f32>(rh) - 0.5f) / sh);
+            blur_pass(blur_down_, blur_src_, blur_a_, dw, dh);
+
+            // Blur: A -> B across, B -> A up and down.
+            glUseProgram(blur_blur_);
+            glUniform4fv(glGetUniformLocation(blur_blur_, "u_taps"), blur::k_max_taps, taps);
+            set4(blur_blur_, "u_misc", 0.0f, 0.0f, static_cast<f32>(k.taps), 0.0f);
+            set4(blur_blur_, "u_scale", dw_u, dh_u, dw_max, dh_max);
+            set4(blur_blur_, "u_step", 1.0f / aw, 0.0f, 0.0f, 0.0f);
+            blur_pass(blur_blur_, blur_a_, blur_b_, dw, dh);
+            set4(blur_blur_, "u_step", 0.0f, 1.0f / ah, 0.0f, 0.0f);
+            blur_pass(blur_blur_, blur_b_, blur_a_, dw, dh);
+
+            // Composite A inside the panel's rounded rectangle, on the original framebuffer.
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(draw_fbo));
+            glViewport(0, 0, fb_w, fb_h);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(cx0, fb_h - cy1, cx1 - cx0, cy1 - cy0);
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(blur_comp_);
+            set4(blur_comp_, "u_scale", dw_u, dh_u, dw_max, dh_max);
+            set4(blur_comp_, "u_rect", pass.x0, pass.y0, pass.x1, pass.y1);
+            set4(blur_comp_, "u_region", static_cast<f32>(rg.x0), static_cast<f32>(fb_h - rg.y1), 1.0f / (ff * aw), 1.0f / (ff * ah));
+            set4(blur_comp_, "u_misc", pass.rounding, pass.saturation, 0.0f, static_cast<f32>(fb_h));
+            glBindTexture(GL_TEXTURE_2D, blur_a_.tex);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (samplers) glBindSampler(0, static_cast<GLuint>(last_sampler));
+            ++blurs_drawn_;
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fbo));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fbo));
+    }
+
+    void destroy_device_objects() {
+        using namespace gl3_detail;
+        if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
+        if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
+        if (ebo_) { glDeleteBuffers(1, &ebo_); ebo_ = 0; }
+        if (program_) { glDeleteProgram(program_); program_ = 0; }
+        destroy_blur_objects();
+    }
+
+    void setup_render_state(const VgDrawData& dd, f32 fb_w, f32 fb_h) {
+        using namespace gl3_detail;
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glEnable(GL_SCISSOR_TEST);
+        glViewport(0, 0, static_cast<GLsizei>(fb_w), static_cast<GLsizei>(fb_h));
+
+        const f32 l = dd.display_pos.x;
+        const f32 r = dd.display_pos.x + dd.display_size.x;
+        const f32 t = dd.display_pos.y;
+        const f32 b = dd.display_pos.y + dd.display_size.y;
+        const f32 proj[16] = {
+            2.0f / (r - l),    0.0f,              0.0f, 0.0f,
+            0.0f,              2.0f / (t - b),    0.0f, 0.0f,
+            0.0f,              0.0f,             -1.0f, 0.0f,
+            (r + l) / (l - r), (t + b) / (b - t), 0.0f, 1.0f,
+        };
+        glUseProgram(program_);
+        glUniform1i(loc_tex_, 0);
+        glUniformMatrix4fv(loc_proj_, 1, static_cast<GLboolean>(GL_FALSE), proj);
+        glActiveTexture(GL_TEXTURE0);
+        glBindVertexArray(active_vao_ ? active_vao_ : vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    }
+
+    /// Vertex arrays are not shared between GL contexts: secondary viewport
+    /// windows (their own contexts, sharing buffers/programs/textures with the
+    /// main one) get a temporary one per render.
+    GLuint_ make_temp_vao() {
+        using namespace gl3_detail;
+        GLuint v = 0;
+        glGenVertexArrays(1, &v);
+        if (!v) return 0;
+        glBindVertexArray(v);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+        const GLsizei stride = static_cast<GLsizei>(sizeof(VgDrawVert));
+        const GLuint p = static_cast<GLuint>(attr_pos_), u = static_cast<GLuint>(attr_uv_), c = static_cast<GLuint>(attr_col_);
+        glEnableVertexAttribArray(p);
+        glEnableVertexAttribArray(u);
+        glEnableVertexAttribArray(c);
+        glVertexAttribPointer(p, 2, GL_FLOAT, static_cast<GLboolean>(GL_FALSE), stride, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0)));
+        glVertexAttribPointer(u, 2, GL_FLOAT, static_cast<GLboolean>(GL_FALSE), stride, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(8)));
+        glVertexAttribPointer(c, 4, GL_UNSIGNED_BYTE, static_cast<GLboolean>(GL_TRUE), stride, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(16)));
+        return v;
+    }
+
+    static VgRendererOpenGL3* self_from_io() {
+        return get_current_context() ? static_cast<VgRendererOpenGL3*>(get_platform_io().renderer_user_data) : nullptr;
+    }
+
+    static void vp_render(VgViewport* vp, void*) {
+        using namespace gl3_detail;
+        VgRendererOpenGL3* self = self_from_io();
+        if (!self || !vp || !vp->draw_data || !self->program_) return;
+        const f32 w = vp->size.x * vp->draw_data->framebuffer_scale.x, h = vp->size.y * vp->draw_data->framebuffer_scale.y;
+        if (!has_flag(vp->flags, VgViewportFlags::NoRendererClear)) {
+            glViewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        self->viewport_pass_ = true;          // the platform made this window's context current
+        self->render_draw_data(*vp->draw_data);
+        self->viewport_pass_ = false;
+    }
+
+    GLuint_ program_ = 0;
+    GLint_  loc_tex_ = -1;
+    GLint_  loc_proj_ = -1;
+    GLuint_ vbo_ = 0, ebo_ = 0, vao_ = 0;
+    GLuint_ active_vao_ = 0;        // temporary VAO while rendering a secondary viewport
+    GLint_  attr_pos_ = -1, attr_uv_ = -1, attr_col_ = -1;
+    bool    viewport_pass_ = false;
+    u32     failed_frames_ = 0;
+    std::vector<GLuint_> textures_;
+    GLuint_ blur_down_ = 0, blur_blur_ = 0, blur_comp_ = 0, blur_vao_ = 0;
+    BlurSurface blur_src_, blur_a_, blur_b_;
+    bool    blur_ready_ = false;
+    bool    blur_enabled_ = true;
+    u64     blurs_drawn_ = 0;
+};
+
+static_assert(VgRendererConcept<VgRendererOpenGL3>,
+              "VgRendererOpenGL3 must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_OPENGL3 || VG_BACKEND_OPENGL3

@@ -1,0 +1,364 @@
+// =============================================================================
+// VanGUI 2.0 — SDL3 GPU API Renderer Backend
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// Port of 1.x backends/vangui_impl_sdlgpu3. Renders with the SDL_GPU API
+// (Vulkan, Direct3D 12 or Metal underneath) using the precompiled shaders in
+// vg_sdlgpu3_shaders.h. SDL_GPU forbids copies inside a render pass, so a
+// frame is two calls:
+//
+//   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+//   ... acquire the swapchain texture ...
+//   r.command_buffer = cmd;
+//   r.prepare_draw_data(*vg::get_draw_data());        // uploads (copy pass)
+//   SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+//   r.render_pass = pass;
+//   r.render_draw_data(*vg::get_draw_data());         // draws (VgRendererConcept)
+//   SDL_EndGPURenderPass(pass); SDL_SubmitGPUCommandBuffer(cmd);
+//
+// Backdrop blur is not implemented on SDL_GPU: blur commands show their tint.
+// Header-style; satisfies VgRendererConcept.
+// =============================================================================
+
+#include "vangui/vangui.h"
+#include "vangui/platform/vg_renderer.h"
+
+#if defined(VG_HAS_SDLGPU3) || defined(VG_HAS_SDL3) || defined(VG_BACKEND_SDLGPU3)
+
+#include <SDL3/SDL.h>
+#include "vg_sdlgpu3_shaders.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <unordered_set>
+
+namespace vg {
+
+class VgRendererSDLGPU3 {
+public:
+    // -- Configuration (before init) --
+    SDL_GPUDevice*          device = nullptr;
+    SDL_GPUTextureFormat    color_target_format = SDL_GPU_TEXTUREFORMAT_INVALID;   // the swapchain's format
+    SDL_GPUSampleCount      msaa_samples = SDL_GPU_SAMPLECOUNT_1;
+    // -- Per frame --
+    SDL_GPUCommandBuffer*   command_buffer = nullptr;   // for prepare_draw_data() and render_draw_data()
+    SDL_GPURenderPass*      render_pass = nullptr;      // for render_draw_data()
+
+    bool init() {
+        if (!device || color_target_format == SDL_GPU_TEXTUREFORMAT_INVALID) return false;
+        return create_device_objects();
+    }
+
+    void shutdown() {
+        if (!device) return;
+        for (SDL_GPUTexture* t : textures_) SDL_ReleaseGPUTexture(device, t);
+        textures_.clear();
+        destroy_device_objects();
+    }
+
+    void new_frame() {
+        if (!pipeline_ && device && failed_frames_++ % 60 == 0) (void)create_device_objects();
+    }
+
+    /// Uploads vertices/indices with a copy pass on `command_buffer`. Call
+    /// before beginning the render pass.
+    void prepare_draw_data(const VgDrawData& dd) {
+        prepared_ = false;
+        if (!device || !command_buffer || !pipeline_) return;
+        if (dd.total_vtx_count <= 0 || dd.total_idx_count <= 0) return;
+        const u64 vsize64 = static_cast<u64>(dd.total_vtx_count) * sizeof(VgDrawVert);
+        const u64 isize64 = static_cast<u64>(dd.total_idx_count) * sizeof(VgDrawIdx);
+        if (vsize64 > 0x7FFFFFFFull || isize64 > 0x7FFFFFFFull) return;
+        const auto vsize = static_cast<Uint32>(vsize64), isize = static_cast<Uint32>(isize64);
+        if (!vbuf_ || vbuf_size_ < vsize) if (!resize(vbuf_, vtrans_, vbuf_size_, vsize + 5000u * sizeof(VgDrawVert), SDL_GPU_BUFFERUSAGE_VERTEX)) return;
+        if (!ibuf_ || ibuf_size_ < isize) if (!resize(ibuf_, itrans_, ibuf_size_, isize + 10000u * sizeof(VgDrawIdx), SDL_GPU_BUFFERUSAGE_INDEX)) return;
+        auto* vdst = static_cast<VgDrawVert*>(SDL_MapGPUTransferBuffer(device, vtrans_, true));
+        auto* idst = static_cast<VgDrawIdx*>(SDL_MapGPUTransferBuffer(device, itrans_, true));
+        if (!vdst || !idst) {
+            if (vdst) SDL_UnmapGPUTransferBuffer(device, vtrans_);
+            if (idst) SDL_UnmapGPUTransferBuffer(device, itrans_);
+            return;
+        }
+        usize vcount = 0, icount = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const auto v = list->vertices();
+            const auto i = list->indices();
+            if ((vcount + v.size()) * sizeof(VgDrawVert) > vsize || (icount + i.size()) * sizeof(VgDrawIdx) > isize) break;   // totals were stale
+            std::memcpy(vdst + vcount, v.data(), v.size_bytes());
+            std::memcpy(idst + icount, i.data(), i.size_bytes());
+            vcount += v.size();
+            icount += i.size();
+        }
+        SDL_UnmapGPUTransferBuffer(device, vtrans_);
+        SDL_UnmapGPUTransferBuffer(device, itrans_);
+        SDL_GPUTransferBufferLocation vloc{vtrans_, 0}, iloc{itrans_, 0};
+        SDL_GPUBufferRegion vreg{vbuf_, 0, vsize}, ireg{ibuf_, 0, isize};
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(command_buffer);
+        if (!copy) return;
+        SDL_UploadToGPUBuffer(copy, &vloc, &vreg, true);
+        SDL_UploadToGPUBuffer(copy, &iloc, &ireg, true);
+        SDL_EndGPUCopyPass(copy);
+        prepared_ = true;
+    }
+
+    /// Draws into `render_pass` (prepare_draw_data() must have run this frame).
+    void render_draw_data(const VgDrawData& dd) {
+        if (!device || !command_buffer || !render_pass || !pipeline_ || !prepared_) return;
+        prepared_ = false;
+        const f32 fb_w = dd.display_size.x * dd.framebuffer_scale.x, fb_h = dd.display_size.y * dd.framebuffer_scale.y;
+        if (!(fb_w >= 1.0f) || !(fb_h >= 1.0f) || !std::isfinite(fb_w) || !std::isfinite(fb_h)) return;
+        setup_render_state(dd, fb_w, fb_h);
+        const VgVec2 off = dd.display_pos, sc = dd.framebuffer_scale;
+        u32 global_idx = 0, global_vtx = 0;
+        for (const VgDrawList* list : dd.draw_lists) {
+            if (!list) continue;
+            const usize nidx = list->indices().size();
+            for (const VgDrawCmd& cmd : list->commands()) {
+                if (VgDrawList::is_blur_command(cmd) && !run_blur_handler(*list, cmd)) continue;   // tint only, or set_blur_handler()
+                if (cmd.callback) { cmd.callback(cmd, cmd.user_data); setup_render_state(dd, fb_w, fb_h); continue; }
+                if (cmd.elem_count == 0 || static_cast<usize>(cmd.idx_offset) + cmd.elem_count > nidx) continue;
+                const f32 x0 = std::max((cmd.clip_rect.min.x - off.x) * sc.x, 0.0f);
+                const f32 y0 = std::max((cmd.clip_rect.min.y - off.y) * sc.y, 0.0f);
+                const f32 x1 = std::min((cmd.clip_rect.max.x - off.x) * sc.x, fb_w);
+                const f32 y1 = std::min((cmd.clip_rect.max.y - off.y) * sc.y, fb_h);
+                if (!(x1 > x0) || !(y1 > y0)) continue;
+                const auto tex = reinterpret_cast<SDL_GPUTexture*>(static_cast<std::uintptr_t>(static_cast<u64>(cmd.texture_id)));
+                if (!tex || !textures_.contains(tex)) continue;    // unknown ids are never bound
+                const SDL_Rect scissor{static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1 - x0), static_cast<int>(y1 - y0)};
+                SDL_SetGPUScissor(render_pass, &scissor);
+                SDL_GPUTextureSamplerBinding binding{tex, sampler_};
+                SDL_BindGPUFragmentSamplers(render_pass, 0, &binding, 1);
+                SDL_DrawGPUIndexedPrimitives(render_pass, cmd.elem_count, 1, cmd.idx_offset + global_idx,
+                                             static_cast<Sint32>(cmd.vtx_offset + global_vtx), 0);
+            }
+            global_idx += static_cast<u32>(nidx);
+            global_vtx += static_cast<u32>(list->vertices().size());
+        }
+        const SDL_Rect full{0, 0, static_cast<int>(fb_w), static_cast<int>(fb_h)};
+        SDL_SetGPUScissor(render_pass, &full);
+    }
+
+    VgTextureID create_texture(u32 width, u32 height, const u8* pixels) {
+        if (!device || !pixels || width == 0 || height == 0 || width > 16384 || height > 16384) return VgTextureID::None;
+        SDL_GPUTextureCreateInfo ti{};
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ti.width = width;
+        ti.height = height;
+        ti.layer_count_or_depth = 1;
+        ti.num_levels = 1;
+        ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        SDL_GPUTexture* tex = SDL_CreateGPUTexture(device, &ti);
+        if (!tex) { debug_log("sdlgpu3: SDL_CreateGPUTexture failed: %s", SDL_GetError()); return VgTextureID::None; }
+        const Uint32 size = width * height * 4;
+        SDL_GPUTransferBufferCreateInfo tbi{};
+        tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        tbi.size = size;
+        SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device, &tbi);
+        void* dst = tb ? SDL_MapGPUTransferBuffer(device, tb, false) : nullptr;
+        if (!dst) {
+            if (tb) SDL_ReleaseGPUTransferBuffer(device, tb);
+            SDL_ReleaseGPUTexture(device, tex);
+            return VgTextureID::None;
+        }
+        std::memcpy(dst, pixels, size);
+        SDL_UnmapGPUTransferBuffer(device, tb);
+        SDL_GPUTextureTransferInfo src{};
+        src.transfer_buffer = tb;
+        SDL_GPUTextureRegion region{};
+        region.texture = tex;
+        region.w = width;
+        region.h = height;
+        region.d = 1;
+        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+        if (cmd) {
+            SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+            if (copy) { SDL_UploadToGPUTexture(copy, &src, &region, false); SDL_EndGPUCopyPass(copy); }
+            SDL_SubmitGPUCommandBuffer(cmd);
+        }
+        SDL_ReleaseGPUTransferBuffer(device, tb);   // SDL keeps it alive until the upload completes
+        textures_.insert(tex);
+        return static_cast<VgTextureID>(reinterpret_cast<std::uintptr_t>(tex));
+    }
+
+    void destroy_texture(VgTextureID id) {
+        auto* tex = reinterpret_cast<SDL_GPUTexture*>(static_cast<std::uintptr_t>(static_cast<u64>(id)));
+        if (tex && device && textures_.erase(tex)) SDL_ReleaseGPUTexture(device, tex);   // deferred by SDL until unused
+    }
+
+    VG_NODISCARD bool ready() const noexcept { return pipeline_ != nullptr; }
+    VG_NODISCARD SDL_GPUGraphicsPipeline* pipeline() const noexcept { return pipeline_; }
+
+private:
+    bool resize(SDL_GPUBuffer*& buf, SDL_GPUTransferBuffer*& trans, Uint32& cur, usize want, SDL_GPUBufferUsageFlags usage) {
+        if (want > 0x7FFFFFFFu) return false;
+        if (buf) SDL_ReleaseGPUBuffer(device, buf);
+        if (trans) SDL_ReleaseGPUTransferBuffer(device, trans);
+        buf = nullptr; trans = nullptr; cur = 0;
+        SDL_GPUBufferCreateInfo bi{};
+        bi.usage = usage;
+        bi.size = static_cast<Uint32>(want);
+        buf = SDL_CreateGPUBuffer(device, &bi);
+        SDL_GPUTransferBufferCreateInfo ti{};
+        ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        ti.size = static_cast<Uint32>(want);
+        trans = SDL_CreateGPUTransferBuffer(device, &ti);
+        if (!buf || !trans) {
+            if (buf) SDL_ReleaseGPUBuffer(device, buf);
+            if (trans) SDL_ReleaseGPUTransferBuffer(device, trans);
+            buf = nullptr; trans = nullptr;
+            debug_log("sdlgpu3: buffer allocation failed: %s", SDL_GetError());
+            return false;
+        }
+        cur = static_cast<Uint32>(want);
+        return true;
+    }
+
+    void setup_render_state(const VgDrawData& dd, f32 fb_w, f32 fb_h) {
+        SDL_BindGPUGraphicsPipeline(render_pass, pipeline_);
+        SDL_GPUBufferBinding vb{vbuf_, 0}, ib{ibuf_, 0};
+        SDL_BindGPUVertexBuffers(render_pass, 0, &vb, 1);
+        SDL_BindGPUIndexBuffer(render_pass, &ib, sizeof(VgDrawIdx) == 2 ? SDL_GPU_INDEXELEMENTSIZE_16BIT : SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_GPUViewport vp{};
+        vp.w = fb_w;
+        vp.h = fb_h;
+        vp.max_depth = 1.0f;
+        SDL_SetGPUViewport(render_pass, &vp);
+        struct { float scale[2]; float translate[2]; } ubo{};
+        ubo.scale[0] = 2.0f / dd.display_size.x;
+        ubo.scale[1] = 2.0f / dd.display_size.y;
+        ubo.translate[0] = -1.0f - dd.display_pos.x * ubo.scale[0];
+        ubo.translate[1] = -1.0f - dd.display_pos.y * ubo.scale[1];
+        SDL_PushGPUVertexUniformData(command_buffer, 0, &ubo, sizeof(ubo));
+    }
+
+    bool create_device_objects() {
+        destroy_device_objects();
+        using namespace sdlgpu3_shaders;
+        SDL_GPUShaderCreateInfo vsi{}, fsi{};
+        vsi.entrypoint = fsi.entrypoint = "main";
+        vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+        vsi.num_uniform_buffers = 1;
+        fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+        fsi.num_samplers = 1;
+        const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device);
+        if (formats & SDL_GPU_SHADERFORMAT_SPIRV) {
+            vsi.format = fsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
+            vsi.code = spirv_vertex; vsi.code_size = sizeof(spirv_vertex);
+            fsi.code = spirv_fragment; fsi.code_size = sizeof(spirv_fragment);
+        } else if (formats & SDL_GPU_SHADERFORMAT_DXBC) {
+            vsi.format = fsi.format = SDL_GPU_SHADERFORMAT_DXBC;
+            vsi.code = dxbc_vertex; vsi.code_size = sizeof(dxbc_vertex);
+            fsi.code = dxbc_fragment; fsi.code_size = sizeof(dxbc_fragment);
+        }
+#if defined(__APPLE__)
+        else if (formats & SDL_GPU_SHADERFORMAT_METALLIB) {
+            vsi.entrypoint = fsi.entrypoint = "main0";
+            vsi.format = fsi.format = SDL_GPU_SHADERFORMAT_METALLIB;
+            vsi.code = metallib_vertex; vsi.code_size = sizeof(metallib_vertex);
+            fsi.code = metallib_fragment; fsi.code_size = sizeof(metallib_fragment);
+        } else if (formats & SDL_GPU_SHADERFORMAT_MSL) {
+            vsi.entrypoint = fsi.entrypoint = "main0";
+            vsi.format = fsi.format = SDL_GPU_SHADERFORMAT_MSL;
+            vsi.code = msl_vertex; vsi.code_size = sizeof(msl_vertex);
+            fsi.code = msl_fragment; fsi.code_size = sizeof(msl_fragment);
+        }
+#endif
+        else {
+            debug_log("sdlgpu3: the device accepts none of the bundled shader formats");
+            return false;
+        }
+        vs_ = SDL_CreateGPUShader(device, &vsi);
+        fs_ = SDL_CreateGPUShader(device, &fsi);
+        if (!vs_ || !fs_) { debug_log("sdlgpu3: shader creation failed: %s", SDL_GetError()); destroy_device_objects(); return false; }
+
+        SDL_GPUVertexBufferDescription vbd{};
+        vbd.slot = 0;
+        vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+        vbd.pitch = sizeof(VgDrawVert);
+        SDL_GPUVertexAttribute attrs[3]{};
+        attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VgDrawVert, pos))};
+        attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VgDrawVert, uv))};
+        attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, static_cast<Uint32>(offsetof(VgDrawVert, col))};
+        SDL_GPUColorTargetBlendState blend{};
+        blend.enable_blend = true;
+        blend.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+        SDL_GPUColorTargetDescription ctd{};
+        ctd.format = color_target_format;
+        ctd.blend_state = blend;
+        SDL_GPUGraphicsPipelineCreateInfo pi{};
+        pi.vertex_shader = vs_;
+        pi.fragment_shader = fs_;
+        pi.vertex_input_state.vertex_buffer_descriptions = &vbd;
+        pi.vertex_input_state.num_vertex_buffers = 1;
+        pi.vertex_input_state.vertex_attributes = attrs;
+        pi.vertex_input_state.num_vertex_attributes = 3;
+        pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        pi.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        pi.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+        pi.multisample_state.sample_count = msaa_samples;
+        pi.target_info.color_target_descriptions = &ctd;
+        pi.target_info.num_color_targets = 1;
+        pipeline_ = SDL_CreateGPUGraphicsPipeline(device, &pi);
+        if (!pipeline_) { debug_log("sdlgpu3: pipeline creation failed: %s", SDL_GetError()); destroy_device_objects(); return false; }
+
+        SDL_GPUSamplerCreateInfo si{};
+        si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+        si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        si.min_lod = -1000.0f;
+        si.max_lod = 1000.0f;
+        sampler_ = SDL_CreateGPUSampler(device, &si);
+        if (!sampler_) { destroy_device_objects(); return false; }
+        failed_frames_ = 0;
+        return true;
+    }
+
+    void destroy_device_objects() {
+        if (!device) return;
+        if (vbuf_) SDL_ReleaseGPUBuffer(device, vbuf_);
+        if (ibuf_) SDL_ReleaseGPUBuffer(device, ibuf_);
+        if (vtrans_) SDL_ReleaseGPUTransferBuffer(device, vtrans_);
+        if (itrans_) SDL_ReleaseGPUTransferBuffer(device, itrans_);
+        if (sampler_) SDL_ReleaseGPUSampler(device, sampler_);
+        if (pipeline_) SDL_ReleaseGPUGraphicsPipeline(device, pipeline_);
+        if (vs_) SDL_ReleaseGPUShader(device, vs_);
+        if (fs_) SDL_ReleaseGPUShader(device, fs_);
+        vbuf_ = ibuf_ = nullptr;
+        vtrans_ = itrans_ = nullptr;
+        sampler_ = nullptr;
+        pipeline_ = nullptr;
+        vs_ = fs_ = nullptr;
+        vbuf_size_ = ibuf_size_ = 0;
+    }
+
+    SDL_GPUShader*           vs_ = nullptr;
+    SDL_GPUShader*           fs_ = nullptr;
+    SDL_GPUGraphicsPipeline* pipeline_ = nullptr;
+    SDL_GPUSampler*          sampler_ = nullptr;
+    SDL_GPUBuffer*           vbuf_ = nullptr;
+    SDL_GPUBuffer*           ibuf_ = nullptr;
+    SDL_GPUTransferBuffer*   vtrans_ = nullptr;
+    SDL_GPUTransferBuffer*   itrans_ = nullptr;
+    Uint32                   vbuf_size_ = 0, ibuf_size_ = 0;
+    bool                     prepared_ = false;
+    u32                      failed_frames_ = 0;
+    std::unordered_set<SDL_GPUTexture*> textures_;
+};
+
+static_assert(VgRendererConcept<VgRendererSDLGPU3>, "VgRendererSDLGPU3 must satisfy VgRendererConcept");
+
+} // namespace vg
+
+#endif // VG_HAS_SDL3 || VG_BACKEND_SDLGPU3

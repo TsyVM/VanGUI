@@ -1,0 +1,16 @@
+VanGUI 2.0 - Notices
+=====================
+
+VanGUI is Copyright (c) 2026 TeamVanilla and is distributed under the MIT
+License (see LICENSE).
+
+Bundled third-party components:
+
+  - Inter, by Rasmus Andersson. The default font is a 14 px bitmap baked from
+    Inter and embedded in the library. Inter is licensed under the SIL Open
+    Font License 1.1 (https://openfontlicense.org).
+
+Optional integrations (not bundled): FreeType, GLFW, SDL2, SDL3, freeglut,
+Allegro 5, Vulkan, Metal, WebGPU, DirectX and the Android NDK keep their own
+licences in their own SDKs. VanGUI's backends compile against the copies you
+install.

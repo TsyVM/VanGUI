@@ -1,0 +1,156 @@
+// =============================================================================
+// VanGUI 2.0 — Basic DX11 Example
+// Copyright (c) 2026 TeamVanilla. All rights reserved.
+//
+// A minimal complete application demonstrating VanGUI with Win32 + Direct3D 11.
+// Shows window creation, VanGUI initialization, the main loop, and cleanup.
+// =============================================================================
+
+#include "vangui/vangui.h"
+
+// Backends are single-file, header-style implementations: include them in one
+// translation unit (their directories are on the include path via CMake).
+#include "vg_platform_win32.vg"
+#include "vg_renderer_dx11.vg"
+#include "vg_audio_win32.h"
+
+#include <cmath>
+#include <vector>
+
+#include <string>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/,
+                   LPSTR /*lpCmdLine*/, int /*nCmdShow*/) {
+    // -------------------------------------------------------------------------
+    // 1. Create the platform and renderer backends
+    // -------------------------------------------------------------------------
+
+    vg::VgPlatformWin32 platform;
+    vg::VgRendererDX11  renderer;
+
+    if (!platform.init()) {
+        MessageBoxW(nullptr, L"Failed to initialize Win32 platform.",
+                    L"VanGUI Error", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    platform.set_title(L"VanGUI 2.0 — Basic Example (DX11)");
+
+    renderer.set_hwnd(platform.get_hwnd());
+    if (!renderer.init()) {
+        MessageBoxW(nullptr, L"Failed to initialize Direct3D 11 renderer.",
+                    L"VanGUI Error", MB_OK | MB_ICONERROR);
+        platform.shutdown();
+        return 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Initialize VanGUI context
+    // -------------------------------------------------------------------------
+
+    auto ctx = vg::create_context();          // dark theme + embedded font included
+
+    // Upload the font atlas to the GPU.
+    auto& atlas = vg::get_font_atlas();
+    if (!atlas.build()) {
+        MessageBoxW(nullptr, L"Failed to build font atlas.", L"VanGUI Error", MB_OK | MB_ICONERROR);
+        renderer.shutdown();
+        platform.shutdown();
+        return 1;
+    }
+    const vg::VgTextureID font_tex = renderer.create_texture(atlas.tex_width(), atlas.tex_height(), atlas.pixel_data().data());
+    atlas.set_tex_id(font_tex);
+
+    // Audio: the mixer plays through waveOut on its own thread.
+    vg::VgAudioDeviceWin32 audio;
+    const bool audio_ok = audio.open(vg::audio_mixer());
+    std::vector<float> tone(48000 / 4);
+    for (size_t i = 0; i < tone.size(); ++i)
+        tone[i] = 0.3f * std::sin(static_cast<float>(i) * 2.0f * 3.14159265f * 440.0f / 48000.0f) *
+                  (1.0f - static_cast<float>(i) / static_cast<float>(tone.size()));
+    const vg::VgAudioClip beep = vg::audio_make_clip(tone, 1, 48000);
+
+    // Controller: A presses the focused widget, the dpad/left stick move focus.
+    vg::nav_enable();
+
+    // -------------------------------------------------------------------------
+    // 3. Application state
+    // -------------------------------------------------------------------------
+    bool  show_demo    = true;
+    bool  show_metrics = false;
+    float clear_color[3] = {0.08f, 0.08f, 0.10f};
+    float slider_val   = 0.5f;
+    int   counter      = 0;
+    bool  checkbox_val = true;
+    std::string name   = "Hello, VanGUI!";
+
+    // -------------------------------------------------------------------------
+    // 4. Main loop
+    // -------------------------------------------------------------------------
+    while (!platform.should_close()) {
+        platform.new_frame();
+        const auto events = platform.poll_events();
+        for (const vg::VgEvent& ev : events)
+            if (ev.type == vg::VgEventType::WindowResize)
+                renderer.handle_resize(static_cast<vg::u32>(ev.delta.x), static_cast<vg::u32>(ev.delta.y));
+
+        renderer.new_frame();
+        vg::set_display_size(platform.get_display_size());
+        vg::set_framebuffer_scale(platform.get_framebuffer_scale());
+        vg::feed_events(events);
+        vg::new_frame();
+
+        if (show_demo)    vg::show_demo_window(&show_demo);
+        if (show_metrics) vg::show_metrics_window(&show_metrics);
+
+        // The same UI written with the one-liner layer (see vangui/vg_oneliners.h).
+        vg::window("VanGUI Controls", [&] {
+            vg::text("Welcome to VanGUI 2.0!");
+            vg::separator();
+            vg::button("Click Me", [&] { ++counter; });
+            vg::same_line();
+            vg::text("Count: %d", counter);
+            vg::slider("Slider", slider_val, 0.0f, 1.0f);
+            vg::checkbox("Enable Feature", checkbox_val);
+            vg::input("Name", name);
+            (void)vg::color_edit3("Clear Color", clear_color);
+            vg::separator();
+            vg::separator();
+            vg::text("Audio: %s", audio_ok ? "waveOut ready" : "unavailable");
+            vg::button("Play tone", [&] { (void)vg::audio_play(beep, 0.8f); });
+            vg::text("Controller: %s", vg::gamepad_connected() ? "connected" : "none");
+            if (vg::gamepad_connected()) {
+                const vg::VgVec2 stick = vg::gamepad_stick(false);
+                vg::text("Left stick %.2f, %.2f  RT %.2f", static_cast<double>(stick.x),
+                         static_cast<double>(stick.y), static_cast<double>(vg::gamepad_trigger(true)));
+                vg::button("Rumble", [] { (void)vg::gamepad_rumble(0.6f, 0.3f, 0.3f); });
+            }
+            vg::separator();
+            vg::checkbox("Show Demo Window", show_demo);
+            vg::checkbox("Show Metrics", show_metrics);
+            vg::text("Frame time: %.3f ms", static_cast<double>(vg::get_delta_time()) * 1000.0);
+        });
+
+        vg::render();
+        renderer.render_draw_data(*vg::get_draw_data());
+        platform.set_cursor(vg::get_mouse_cursor());
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Cleanup
+    // -------------------------------------------------------------------------
+
+    audio.close();
+    renderer.destroy_texture(font_tex);
+    vg::destroy_context(ctx.get());
+    ctx.reset();
+    renderer.shutdown();
+    platform.shutdown();
+
+    return 0;
+}
