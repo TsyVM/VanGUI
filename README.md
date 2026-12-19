@@ -19,6 +19,8 @@ same static library as the widgets.
 This is version 2.0, a line-by-line rewrite of VanGUI 1.x. It ships as prebuilt static libraries, public
 headers and 22 platform and renderer backends in source form.
 
+<p align="center"><img src="docs/screenshots/scene_01_studio.png" width="820" alt="A docked application with a menu bar, a sortable table, a form, an inspector and a log, drawn by VanGUI"></p>
+
 ## Quick start
 
 A complete Windows program on Win32 and Direct3D 11. `examples/example_basic_dx11.vg` is the longer
@@ -79,6 +81,8 @@ vg::window("Tools", [&] { vg::button("Save", save); });
 // The fluent van:: facade, from <vangui/van.h>
 van::button("Save", { .primary = true }).on_click(save).tooltip("Write to disk");
 ```
+
+<p align="center"><img src="docs/screenshots/scene_06_demo_window.png" width="405" alt="The demo window"> <img src="docs/screenshots/scene_08_light_theme.png" width="405" alt="The same application in the light theme"></p>
 
 ## What is in the library
 
